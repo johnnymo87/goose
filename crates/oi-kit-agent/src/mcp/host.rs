@@ -65,6 +65,10 @@ pub trait ExtensionHost<C: ExtensionSpec>: Send + Sync {
         DEFAULT_EXTENSION_TIMEOUT
     }
 
+    fn startup_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Where extensions run when their set has no working directory.
     fn default_working_dir(&self) -> PathBuf {
         std::env::current_dir().unwrap_or_default()
