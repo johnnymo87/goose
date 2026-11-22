@@ -29,6 +29,10 @@ pub trait MachineSession: MaybeSend + MaybeSync {
     fn reported_context_tokens(&self) -> Option<i64> {
         None
     }
+    /// Skip threshold-triggered proactive compaction (e.g. when rolling memory is active).
+    fn skip_proactive_compaction(&self) -> bool {
+        false
+    }
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
