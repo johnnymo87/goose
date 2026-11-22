@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: wire startup_timeout into ConnectContext and register startup_timeout module.
 //! The MCP extension runtime: scoped slots, leases, tool catalogs, dispatch and
 //! transports. Everything application-specific comes from an [`ExtensionHost`].
 //!
@@ -37,6 +38,7 @@ mod host;
 mod lease;
 pub mod malware_check;
 mod operation;
+pub mod startup_timeout;
 mod stdio;
 mod streamable_http;
 pub mod tool_schema_normalize;
@@ -681,6 +683,7 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
         let tools_version = Arc::new(AtomicU64::new(0));
         let ctx = |timeout: Option<u64>, working_dir: PathBuf| ConnectContext {
             timeout: self.timeout(timeout),
+            startup_timeout: self.host.startup_timeout(),
             client_name: client.name.clone(),
             client_version: client.version.clone(),
             capabilities: client.capabilities.clone(),
