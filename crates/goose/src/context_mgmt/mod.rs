@@ -1,4 +1,5 @@
-// Modified by Jonathan Mohrbacher, 2026: self-compaction kind.
+// Modified by Jonathan Mohrbacher, 2026: self-compaction kind; rolling memory module.
+pub mod rolling;
 pub use oi_kit_context_management::structured;
 
 use std::sync::Arc;
