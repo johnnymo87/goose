@@ -1,4 +1,6 @@
+// Modified by Jonathan Mohrbacher, 2026: MCP server startup is bounded by GOOSE_EXTENSION_STARTUP_TIMEOUT (see startup_timeout.rs).
 use crate::action_required_manager::{ActionRequiredManager, ElicitationOutcome};
+use crate::mcp::startup_timeout::bound_startup;
 use crate::mcp::{ToolCallNotificationEmitter, TraceContextInjector};
 
 pub const SESSION_ID_HEADER: &str = "agent-session-id";
@@ -518,6 +520,7 @@ impl std::fmt::Debug for GooseMcpClientCapabilities {
 #[derive(Clone)]
 pub struct ConnectContext {
     pub timeout: Duration,
+    pub startup_timeout: Option<Duration>,
     pub client_name: String,
     pub client_version: String,
     pub capabilities: GooseMcpClientCapabilities,
@@ -549,6 +552,7 @@ impl McpClient {
     {
         let ConnectContext {
             timeout,
+            startup_timeout,
             client_name,
             client_version,
             capabilities,
@@ -579,10 +583,15 @@ impl McpClient {
                 } else {
                     ClientLifecycleMode::Initialize
                 };
-                client.serve_with_lifecycle(transport, lifecycle).await?
+                bound_startup(
+                    startup_timeout,
+                    client.serve_with_lifecycle(transport, lifecycle),
+                )
+                .await?
             } else {
-                client
-                    .serve_with_lifecycle(
+                bound_startup(
+                    startup_timeout,
+                    client.serve_with_lifecycle(
                         transport,
                         ClientLifecycleMode::Auto {
                             preferred_versions: vec![
@@ -591,8 +600,9 @@ impl McpClient {
                             ],
                             legacy_version: Some(ProtocolVersion::V_2025_11_25),
                         },
-                    )
-                    .await?
+                    ),
+                )
+                .await?
             };
         let server_info = client.peer_info().map(|info| {
             let mut initialize_result = InitializeResult::new(info.capabilities.clone())
