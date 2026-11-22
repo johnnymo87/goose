@@ -188,6 +188,12 @@ fn hidden_prompt(messages: &[Message], request_index: usize) -> Option<usize> {
         })
 }
 
+const COMPACTION_FAILURE_PREFIX: &str = "Ran into this error trying to compact: ";
+
+pub fn is_compaction_failure_message(message: &str) -> bool {
+    message.starts_with(COMPACTION_FAILURE_PREFIX)
+}
+
 fn compaction_failure_message(error: &anyhow::Error) -> Message {
     let provider_error = error.downcast_ref::<ProviderError>();
     if let Some(err @ ProviderError::CreditsExhausted { .. }) = provider_error {
@@ -196,7 +202,7 @@ fn compaction_failure_message(error: &anyhow::Error) -> Message {
     Message::assistant().with_error(
         provider_error.map_or(MessageErrorKind::Other, MessageErrorKind::from),
         format!(
-            "Ran into this error trying to compact: {error}.\n\n\
+            "{COMPACTION_FAILURE_PREFIX}{error}.\n\n\
              Please try again or create a new session"
         ),
     )
