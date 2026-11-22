@@ -1,4 +1,6 @@
+// Modified by Jonathan Mohrbacher, 2026: cache-miss breaker module.
 mod active_run;
+pub mod cache_miss_breaker;
 pub mod context_report;
 pub mod execute_commands;
 pub mod extension;
