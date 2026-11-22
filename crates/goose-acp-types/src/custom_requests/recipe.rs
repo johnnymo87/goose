@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: accept jsonSchema alias in RecipeResponseDto.
 use std::collections::HashMap;
 
 use agent_client_protocol::{JsonRpcRequest, JsonRpcResponse};
@@ -82,6 +83,7 @@ pub struct RecipeSettingsDto {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecipeResponseDto {
+    #[serde(alias = "jsonSchema")]
     pub json_schema: serde_json::Value,
 }
 
