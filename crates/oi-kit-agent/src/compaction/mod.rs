@@ -580,15 +580,16 @@ impl<S: MachineSession, E: CompactionEffect> Operation<S, E> for CompactionOpera
                 .await;
         }
 
-        if proactive_compaction_tokens(
-            session,
-            conversation,
-            self.estimator.as_ref(),
-            self.context_limit,
-            self.threshold,
-        )
-        .await?
-        .is_none()
+        if session.skip_proactive_compaction()
+            || proactive_compaction_tokens(
+                session,
+                conversation,
+                self.estimator.as_ref(),
+                self.context_limit,
+                self.threshold,
+            )
+            .await?
+            .is_none()
             || !replied_since_last_summary(conversation)
             || !has_history_beyond_prompt(messages)
             || has_outstanding_tool_calls(messages_since_kickoff(conversation)?)
