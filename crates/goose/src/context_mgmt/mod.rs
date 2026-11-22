@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: self-compaction kind.
 pub use oi_kit_context_management::structured;
 
 use std::sync::Arc;
@@ -62,6 +63,30 @@ pub(crate) fn tool_pair_summarization_enabled() -> bool {
         .unwrap_or(false)
 }
 
+const CONVERSATION_CONTINUATION_TEXT: &str =
+    "Your context was compacted. The previous message contains a summary of the conversation so far.
+Do not mention that you read a summary or that conversation summarization occurred.
+Just continue the conversation naturally based on the summarized context.";
+
+const TOOL_LOOP_CONTINUATION_TEXT: &str =
+    "Your context was compacted. The previous message contains a summary of the conversation so far.
+Do not mention that you read a summary or that conversation summarization occurred.
+Continue calling tools as necessary to complete the task.";
+
+const MANUAL_COMPACT_CONTINUATION_TEXT: &str =
+    "Your context was compacted at the user's request. The previous message contains a summary of the conversation so far.
+Do not mention that you read a summary or that conversation summarization occurred.
+Just continue the conversation naturally based on the summarized context.";
+
+pub const SELF_COMPACT_CONTINUATION_TEXT: &str =
+    "You compacted your own context. The previous message contains a summary of the conversation so far.\nThe next user message is the resumption prompt you wrote before compacting. Act on it.\nDo not mention that you read a summary or that conversation summarization occurred.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionKind {
+    Auto,
+    Manual,
+    SelfRequested,
+}
 /// Summaries persisted before the `compaction_summary` flag existed are known
 /// by the continuation text compaction merges into them. Conversation repair
 /// may have concatenated it onto the summary text, so match the tail.
@@ -74,6 +99,7 @@ pub fn is_compaction_summary(message: &Message) -> bool {
                     CONVERSATION_CONTINUATION_TEXT,
                     TOOL_LOOP_CONTINUATION_TEXT,
                     MANUAL_COMPACT_CONTINUATION_TEXT,
+                    SELF_COMPACT_CONTINUATION_TEXT,
                 ]
                 .iter()
                 .any(|continuation| text.text.ends_with(continuation)),
@@ -81,6 +107,246 @@ pub fn is_compaction_summary(message: &Message) -> bool {
             }))
 }
 
+pub struct CompactionResult {
+    pub conversation: Conversation,
+    /// Billable usage of the summarization call, counting the raw model
+    /// output even when it is rewritten to the rendered structured summary.
+    pub usage: ProviderUsage,
+    /// Estimated tokens of the agent-visible context retained after
+    /// compaction. Smaller than the billable output when the raw response was
+    /// rewritten to the rendered structured summary.
+    pub retained_context_tokens: i64,
+}
+
+struct RefCompactionModel<'a> {
+    provider: &'a dyn Provider,
+    model_config: &'a ModelConfig,
+    session_id: &'a str,
+}
+
+#[async_trait::async_trait]
+impl oi_kit_context_management::CompactionModel for RefCompactionModel<'_> {
+    async fn complete(
+        &self,
+        system: &str,
+        messages: &[Message],
+    ) -> Result<(Message, ProviderUsage), ProviderError> {
+        let span = oi_kit_agent::inference::chat_span(
+            self.provider,
+            self.model_config,
+            self.session_id,
+            "compaction",
+        );
+        let result = crate::model_config::complete_one_shot(
+            self.provider,
+            self.model_config,
+            self.session_id,
+            system,
+            messages,
+            &[],
+        )
+        .instrument(span.clone())
+        .await;
+        match &result {
+            Ok((_, usage)) => oi_kit_agent::inference::record_chat_usage(&span, usage),
+            Err(error) => {
+                span.record("error.type", error.telemetry_type());
+            }
+        }
+        result
+    }
+}
+
+/// Compact messages by summarizing them
+///
+/// This function performs the actual compaction by summarizing messages and updating
+/// their visibility metadata. It does not check thresholds - use `check_if_compaction_needed`
+/// first to determine if compaction is necessary.
+///
+/// # Arguments
+/// * `provider` - The provider to use for summarization
+/// * `session_id` - The session to use for summarization
+/// * `conversation` - The current conversation history
+/// * `kind` - The kind of compaction (Auto, Manual, SelfRequested)
+pub async fn compact_messages_with_kind(
+    provider: &dyn Provider,
+    model_config: &ModelConfig,
+    session_id: &str,
+    conversation: &Conversation,
+    kind: CompactionKind,
+) -> Result<CompactionResult> {
+    info!("Performing message compaction");
+
+    let messages = conversation.messages();
+
+    let has_text_only = |msg: &Message| {
+        let has_text = msg
+            .content
+            .iter()
+            .any(|c| matches!(c, MessageContent::Text(_)));
+        let has_tool_content = msg.content.iter().any(|c| {
+            matches!(
+                c,
+                MessageContent::ToolRequest(_) | MessageContent::ToolResponse(_)
+            )
+        });
+        has_text && !has_tool_content
+    };
+
+    // Turn-context events are agent-appended, never the message to preserve.
+    let (preserved_user_message, preserved_idx, is_most_recent) = if kind == CompactionKind::Auto {
+        let found_msg = messages.iter().enumerate().rev().find_map(|(idx, msg)| {
+            if !msg.is_agent_visible()
+                || msg.is_turn_context()
+                || !matches!(msg.role, rmcp::model::Role::User)
+            {
+                return None;
+            }
+
+            let projected = msg.agent_visible_content();
+            if !has_text_only(&projected) {
+                return None;
+            }
+
+            let preserved = projected
+                .content
+                .into_iter()
+                .filter(|content| matches!(content, MessageContent::Text(_)))
+                .fold(
+                    Message::user().with_metadata(MessageMetadata::agent_only()),
+                    Message::with_content,
+                );
+            Some((idx, preserved))
+        });
+
+        if let Some((idx, msg)) = found_msg {
+            let is_last = messages[idx + 1..].iter().all(Message::is_turn_context);
+            (Some(msg), Some(idx), is_last)
+        } else {
+            (None, None, false)
+        }
+    } else {
+        (None, None, false)
+    };
+
+    let messages_to_compact = messages.as_slice();
+
+    let model = RefCompactionModel {
+        provider,
+        model_config,
+        session_id,
+    };
+    let templates = compaction_templates()?;
+    let oi_kit_context_management::Summary {
+        message: summary_message,
+        usage: summarization_usage,
+    } = oi_kit_context_management::summarize(
+        &model,
+        Some(&GooseTokenEstimator),
+        &templates,
+        messages_to_compact,
+    )
+    .await?;
+
+    // Create the final message list with updated visibility metadata:
+    // 1. Original messages become user_visible but not agent_visible
+    // 2. Summary message becomes agent_visible but not user_visible
+    // 3. Assistant messages to continue the conversation are also agent_visible but not user_visible
+    let mut final_messages = Vec::new();
+
+    for msg in messages_to_compact {
+        let updated_metadata = msg.metadata.clone().with_agent_invisible();
+        let updated_msg = msg.clone().with_metadata(updated_metadata);
+        final_messages.push(updated_msg);
+    }
+
+    let summary_msg =
+        summary_message.with_metadata(MessageMetadata::agent_only().with_compaction_summary());
+
+    let mut continuation_messages = vec![summary_msg];
+
+    let continuation_text = match kind {
+        CompactionKind::SelfRequested => SELF_COMPACT_CONTINUATION_TEXT,
+        CompactionKind::Manual => MANUAL_COMPACT_CONTINUATION_TEXT,
+        CompactionKind::Auto => {
+            if is_most_recent {
+                CONVERSATION_CONTINUATION_TEXT
+            } else {
+                TOOL_LOOP_CONTINUATION_TEXT
+            }
+        }
+    };
+
+    let continuation_msg = Message::assistant()
+        .with_text(continuation_text)
+        .with_metadata(MessageMetadata::agent_only());
+    let continuation_created = continuation_msg.created;
+    continuation_messages.push(continuation_msg);
+
+    let (merged_continuation, _issues) =
+        crate::conversation::merge_consecutive_messages(continuation_messages);
+    final_messages.extend(merged_continuation);
+
+    if let Some(mut user_msg) = preserved_user_message {
+        user_msg.created = continuation_created;
+        final_messages.push(user_msg);
+    }
+
+    // Carry the turn's own context event (it follows the preserved prompt) so
+    // a mid-turn retry keeps it; anything earlier belongs to a previous turn.
+    if let Some(carry_from) = preserved_idx.map(|idx| idx + 1) {
+        if let Some(turn_context) = messages_to_compact[carry_from..]
+            .iter()
+            .rev()
+            .find(|msg| msg.is_turn_context() && msg.is_agent_visible())
+        {
+            let mut carried = turn_context.clone();
+            carried.id = None;
+            // Storage reloads order by created_timestamp; the copy must keep
+            // its appended position, not resurface at the original event's time.
+            if let Some(latest) = final_messages.iter().map(|msg| msg.created).max() {
+                carried.created = carried.created.max(latest);
+            }
+            final_messages.push(carried);
+        }
+    }
+
+    let conversation = Conversation::new_unvalidated(final_messages);
+    let retained_context_tokens = match count_context_tokens(conversation.messages()).await {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            warn!("Failed to count retained context tokens, using billable output tokens: {error}");
+            summarization_usage.usage.output_tokens.unwrap_or(0)
+        }
+    };
+
+    Ok(CompactionResult {
+        conversation,
+        usage: summarization_usage,
+        retained_context_tokens,
+    })
+}
+
+pub async fn compact_messages(
+    provider: &dyn Provider,
+    model_config: &ModelConfig,
+    session_id: &str,
+    conversation: &Conversation,
+    manual_compact: bool,
+) -> Result<CompactionResult> {
+    compact_messages_with_kind(
+        provider,
+        model_config,
+        session_id,
+        conversation,
+        if manual_compact {
+            CompactionKind::Manual
+        } else {
+            CompactionKind::Auto
+        },
+    )
+    .await
+}
 /// Estimate the tokens of the agent-visible messages, counted the same way
 /// as the fallback estimation in `check_if_compaction_needed`.
 pub(crate) async fn count_context_tokens(messages: &[Message]) -> Result<i64> {
@@ -628,5 +894,86 @@ mod tests {
         let result = tool_ids_to_summarize(&conversation, 2, 7);
         assert_eq!(result.len(), TOOLCALL_SUMMARIZATION_BATCH_SIZE);
         assert_eq!(result[0], "call0");
+    }
+
+    #[tokio::test]
+    async fn self_compact_kind_selects_continuation_and_drops_preserved_prompt() {
+        let provider = MockProvider::new(Message::assistant().with_text("mock summary"), 100_000);
+        let conversation = Conversation::new_unvalidated(vec![
+            Message::user().with_text("initial prompt"),
+            Message::assistant().with_text("response"),
+            Message::user().with_text("last prompt that would be preserved in auto"),
+        ]);
+        let model_config = provider.config.clone();
+        let compaction = compact_messages_with_kind(
+            &provider,
+            &model_config,
+            "test-session-id",
+            &conversation,
+            CompactionKind::SelfRequested,
+        )
+        .await
+        .unwrap();
+
+        let agent_visible = compaction.conversation.agent_visible_messages();
+        let continuation = agent_visible
+            .iter()
+            .find(|m| {
+                m.role == Role::Assistant
+                    && m.as_concat_text().contains("compacted your own context")
+            })
+            .expect("should have self-compact continuation text");
+        assert_eq!(
+            continuation.as_concat_text(),
+            SELF_COMPACT_CONTINUATION_TEXT
+        );
+
+        let preserved_user = agent_visible.iter().any(|m| {
+            m.role == Role::User
+                && m.as_concat_text()
+                    .contains("last prompt that would be preserved in auto")
+        });
+        assert!(
+            !preserved_user,
+            "SelfRequested compaction must not preserve user prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_compact_kind_selects_continuation_and_drops_preserved_prompt() {
+        let provider = MockProvider::new(Message::assistant().with_text("mock summary"), 100_000);
+        let conversation = Conversation::new_unvalidated(vec![
+            Message::user().with_text("initial prompt"),
+            Message::assistant().with_text("response"),
+            Message::user().with_text("last prompt"),
+        ]);
+        let model_config = provider.config.clone();
+        let compaction = compact_messages_with_kind(
+            &provider,
+            &model_config,
+            "test-session-id",
+            &conversation,
+            CompactionKind::Manual,
+        )
+        .await
+        .unwrap();
+
+        let agent_visible = compaction.conversation.agent_visible_messages();
+        let continuation = agent_visible
+            .iter()
+            .find(|m| m.role == Role::Assistant && m.as_concat_text().contains("user's request"))
+            .expect("should have manual compact continuation text");
+        assert_eq!(
+            continuation.as_concat_text(),
+            MANUAL_COMPACT_CONTINUATION_TEXT
+        );
+
+        let preserved_user = agent_visible
+            .iter()
+            .any(|m| m.role == Role::User && m.as_concat_text().contains("last prompt"));
+        assert!(
+            !preserved_user,
+            "Manual compaction must not preserve user prompt"
+        );
     }
 }
