@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: postprocess_response hook for tool-response subdirectory hints.
 use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_provider_types::conversation::message::{Message, ToolRequest};
@@ -53,6 +54,14 @@ pub trait ExtensionSource<S: Sync, C: ExtensionSpec>: Send + Sync {
         result: ToolCallResult,
     ) -> ToolCallResult {
         result
+    }
+
+    fn postprocess_response(
+        &self,
+        _session: &S,
+        _conversation: &Conversation,
+        _response: &mut Message,
+    ) {
     }
 
     /// System prompt parts describing the lease's extensions.
@@ -199,7 +208,9 @@ where
             let result = self.source.decorate(session, &request, result);
             calls.push((request, result));
         }
-        let (actions, response) = self.batch.run(calls, emit).await?;
+        let (actions, mut response) = self.batch.run(calls, emit).await?;
+        self.source
+            .postprocess_response(session, conversation, &mut response);
         applied(
             actions
                 .into_iter()
