@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: subdirectory hints are delivered in tool responses, not the system prompt.
 //! Exposes extension capabilities and executes requests that belong to them.
 
 use std::collections::HashSet;
@@ -245,6 +246,19 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         result: ToolCallResult,
     ) -> ToolCallResult {
         traced(session, request, result)
+    }
+
+    fn postprocess_response(
+        &self,
+        session: &Session,
+        conversation: &Conversation,
+        response: &mut Message,
+    ) {
+        crate::agents::state_machine::subdirectory_hints::deliver_subdirectory_hints(
+            response,
+            conversation,
+            &session.working_dir,
+        );
     }
 
     async fn prompt_parts(
