@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: export retry and compaction failure checks for turn errors.
 //! Runs an ordered, re-entrant pipeline over persisted conversation state.
 //!
 //! Callers persist incoming messages, construct `Step`s from their own operations,
@@ -56,6 +57,7 @@ pub(crate) use tool_confirmation::{
 };
 
 pub(super) use inference_preparation::GooseInferenceRequestPreparer;
+pub(crate) use oi_kit_agent::compaction::is_compaction_failure_message;
 pub(super) use oi_kit_agent::compaction::{CompactionMode, CompactionOperation};
 pub(super) use oi_kit_agent::skills::SkillOperation;
 pub(super) use ops_auto_effort::AutoEffortOperation;
@@ -67,6 +69,7 @@ pub(super) use ops_mcp_prompts::McpPromptOperation;
 pub(super) use ops_platform_extensions::PlatformExtensionOperation;
 pub(super) use ops_project::ProjectOperation;
 pub(super) use ops_recipe::RecipeOperation;
+pub(crate) use ops_retry::is_retry_failure_message;
 pub(super) use ops_retry::RetryOperation;
 pub(super) use ops_skills::{GooseSkillSource, NO_SKILLS_HELP};
 pub(super) use ops_status::StatusOperation;
