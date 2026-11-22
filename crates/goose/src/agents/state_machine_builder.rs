@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: register self-compaction operation.
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -21,10 +22,11 @@ use crate::agents::state_machine::{
     DoctorOperation, ExpiredToolsOperation, FinalOutputOperation, GooseEffect, GooseExtensions,
     GooseFinalOutputSchemaSource, GooseInferenceProvider, GooseInferenceRequestPreparer,
     GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
-    PlatformExtensionOperation, ProjectOperation, RecipeOperation, RetryOperation, SkillOperation,
-    SlashCommandOperation, StateMachine, StatusOperation, Step, StopHookOperation,
-    SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation,
-    ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
+    PlatformExtensionOperation, ProjectOperation, RecipeOperation, RetryOperation,
+    SelfCompactOperation, SelfCompactTurnLimitOperation, SkillOperation, SlashCommandOperation,
+    StateMachine, StatusOperation, Step, StopHookOperation, SubagentOperation,
+    SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral,
+    ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
     UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
@@ -227,6 +229,28 @@ pub(crate) fn build_state_machine(
         Arc::new(MaxTurnsOperation::new(max_turns)),
         Arc::new(StatusOperation::new(provider.clone(), model_config.clone())),
     ]);
+    if !manages_own_context {
+        let before_tool_approval = operations
+            .iter()
+            .position(|operation| operation.name() == "tool_approval")
+            .unwrap_or(0);
+        operations.insert(
+            before_tool_approval,
+            Arc::new(SelfCompactOperation::new(
+                provider.clone(),
+                model_config.clone(),
+                max_turns,
+            )),
+        );
+        let before_max_turns = operations
+            .iter()
+            .position(|operation| operation.name() == "max_turns")
+            .unwrap_or(operations.len());
+        operations.insert(
+            before_max_turns,
+            Arc::new(SelfCompactTurnLimitOperation::new(max_turns)),
+        );
+    }
     operations.extend(extra_operations);
     let request_preparer = GooseInferenceRequestPreparer {
         services,
