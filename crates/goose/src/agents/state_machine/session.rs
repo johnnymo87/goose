@@ -46,6 +46,9 @@ impl MachineSession for Session {
     fn reported_context_tokens(&self) -> Option<i64> {
         self.usage.total_tokens
     }
+    fn skip_proactive_compaction(&self) -> bool {
+        crate::context_mgmt::rolling::is_on(self)
+    }
 }
 
 #[async_trait]
