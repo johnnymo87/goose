@@ -9,7 +9,7 @@ use crate::extension::{ExtensionError, ExtensionResult, ProcessExit};
 use crate::mcp::client::{ConnectContext, McpClient};
 use crate::mcp::container::Container;
 use crate::mcp::malware_check;
-use crate::mcp::startup_timeout::{kill_process_group, StartupStderr};
+use crate::mcp::startup_timeout::{FailedStartKill, StartupStderr};
 use crate::subprocess::spawn_long_lived_mcp_subprocess;
 
 pub(super) async fn connect<C: super::ExtensionSpec>(
@@ -72,16 +72,19 @@ pub async fn spawn(mut command: Command, ctx: ConnectContext) -> ExtensionResult
     }
 
     let (transport, stderr) = spawn_long_lived_mcp_subprocess(command).await?;
-    let child_pid = transport.id();
+    let failed_start_kill = FailedStartKill::new(transport.id());
     let stderr = stderr.ok_or_else(|| {
         ExtensionError::SetupError("failed to attach child process stderr".to_owned())
     })?;
     let stderr = StartupStderr::capture(stderr);
 
     match McpClient::connect(transport, ctx).await {
-        Ok(client) => Ok(client),
+        Ok(client) => {
+            failed_start_kill.disarm();
+            Ok(client)
+        }
         Err(error) => {
-            kill_process_group(child_pid);
+            drop(failed_start_kill);
             Err(ProcessExit::new(stderr.collect().await, error).into())
         }
     }
