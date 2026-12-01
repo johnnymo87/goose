@@ -47,7 +47,7 @@ fn recipe_to_store(
     let yaml = raw.to_yaml().map_err(invalid_recipe)?;
     validate_recipe_template_from_content(&yaml, None).map_err(invalid_recipe)?;
 
-    let recipe = if session.session_type == SessionType::Scheduled {
+    let mut recipe = if session.session_type == SessionType::Scheduled {
         raw
     } else {
         let values: Vec<(String, String)> = session
@@ -69,6 +69,8 @@ fn recipe_to_store(
             Err(e) => return Err(invalid_recipe(e)),
         }
     };
+    recipe.retry = None;
+    recipe.sub_recipes = None;
 
     if let Some(response) = recipe.response.clone() {
         FinalOutputTool::try_new(response.json_schema).map_err(invalid_recipe)?;
@@ -123,7 +125,7 @@ impl AcpConnection {
             }
         }
 
-        let mut session = self
+        let session = self
             .services
             .session_manager
             .get_session(session_id, false)
@@ -179,7 +181,6 @@ impl AcpConnection {
         }
 
         let Some(recipe) = recipe else {
-            self.render_stored_recipe_template(&mut session).await?;
             return Ok(EmptyResponse {});
         };
         self.services
@@ -191,37 +192,6 @@ impl AcpConnection {
             .internal_err_ctx("Failed to persist recipe to session")?;
 
         Ok(EmptyResponse {})
-    }
-
-    async fn render_stored_recipe_template(
-        &self,
-        session: &mut Session,
-    ) -> Result<(), agent_client_protocol::Error> {
-        let Some(recipe) = &session.recipe else {
-            return Ok(());
-        };
-        let yaml = recipe.to_yaml().internal_err()?;
-        if session.session_type == SessionType::Scheduled
-            || !(yaml.contains("{{") || yaml.contains("{%"))
-        {
-            return Ok(());
-        }
-        let Some(rendered) = self.render_recipe(
-            recipe,
-            &crate::recipe::local_recipes::get_recipe_library_dir(true),
-            session.user_recipe_values.clone().unwrap_or_default(),
-        )?
-        else {
-            return Ok(());
-        };
-        self.services
-            .session_manager
-            .update(&session.id)
-            .recipe(Some(rendered))
-            .apply()
-            .await
-            .internal_err_ctx("Failed to persist rendered recipe to session")?;
-        Ok(())
     }
 }
 
