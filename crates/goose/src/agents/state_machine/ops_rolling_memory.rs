@@ -18,7 +18,7 @@ use crate::conversation::message::{Message, MessageUsage, SystemNotificationType
 use crate::conversation::Conversation;
 use crate::providers::base::Provider;
 use crate::session::{Session, SessionManager};
-use goose_providers::model::ModelConfig;
+use oi_kit_providers::model::ModelConfig;
 use rmcp::model::Role;
 
 pub struct RollingMemoryOperation {
@@ -214,10 +214,8 @@ impl Operation<Session, GooseEffect> for RollingMemoryOperation {
                 ));
 
                 let effects = vec![
-                    GooseEffect::CompactConversation {
-                        conversation: folded_conv,
-                        usage: Some(*usage),
-                    },
+                    GooseEffect::RecordUsage(usage),
+                    GooseEffect::CompactConversation(folded_conv),
                     ConversationEffect::SetMessageOperationNote {
                         message_id: kickoff_id,
                         operation: "rolling_memory".to_string(),

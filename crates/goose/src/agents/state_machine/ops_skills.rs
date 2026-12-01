@@ -21,13 +21,13 @@ pub(crate) const NO_SKILLS_HELP: &str = "No skills installed.\n\n\
     - .agents/skills/ (in current project)\n";
 
 pub struct SkillOperation<'a> {
-    inner: goose_agent::skills::SkillOperation<'a, Session>,
+    inner: oi_kit_agent::skills::SkillOperation<'a, Session>,
 }
 
 impl<'a> SkillOperation<'a> {
     pub fn new(source: Arc<dyn SkillSource<Session> + 'a>) -> Self {
         Self {
-            inner: goose_agent::skills::SkillOperation::new(source),
+            inner: oi_kit_agent::skills::SkillOperation::new(source),
         }
     }
 
