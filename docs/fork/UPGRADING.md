@@ -139,9 +139,15 @@ upgrade. Say so to the coordinator and stop.
 4. Push your commits onto `upstream-sync/vX.Y.Z` itself (one commit per patch, never
    a merge), mark the draft PR ready, and run `adversarial-reviewer-opus` on its diff.
 5. Merge it with `gh pr merge <N> -R johnnymo87/goose --rebase`. The fork allows only
-   rebase merges, and `base/*` and `patched/*` require linear history: L1 needs one
-   commit per patch, and a squash would fold the stack (and the `fork-sync/` report)
-   into one commit, which L1 refuses.
+   rebase merges: L1 needs one commit per patch, and a squash would fold the stack
+   (and the `fork-sync/` report) into one commit, which L1 refuses. (Ruleset
+   `27848362` enforces `non_fast_forward` + `deletion` on `patched/*`, `base/*`,
+   `fork-main`, and `main`; ruleset `28445345` enforces `required_linear_history` on
+   `fork-main` and `main` only. `base/*` and `patched/*` are intentionally excluded
+   from `required_linear_history` because `fork-main` is an orphan branch and
+   upstream release tags contain historical merge commits such as `3b035182b`, which
+   otherwise cause GitHub to reject creating new `base/*` or `patched/*` branches
+   with `GH013`.)
 6. Then run L1 for that version:
    `gh workflow run upstream-sync.yml -R johnnymo87/goose -f real=true -f target=vX.Y.Z`
    (without `real=true` it is a `test-l1/` rehearsal). It re-applies
