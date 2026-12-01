@@ -9,8 +9,8 @@
 
 use crate::agents::state_machine::{is_compaction_failure_message, is_retry_failure_message};
 use crate::conversation::message::{ErrorContent, Message, MessageContent, MessageErrorKind};
-use goose_agent::max_turns::MAX_TURNS_MESSAGE;
-use goose_providers::errors::ProviderError;
+use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
+use oi_kit_providers::errors::ProviderError;
 use serde::Serialize;
 
 pub(crate) const TURN_ERROR_MESSAGE_MAX_BYTES: usize = 2048;
