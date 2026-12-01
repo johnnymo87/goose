@@ -477,16 +477,6 @@ fn refusal_from_abnormal(abnormal: &AbnormalGoogleResponse<'_>) -> Option<Provid
     None
 }
 
-fn empty_abnormal_finish_error(reason: &str, message: Option<&str>) -> ProviderError {
-    let detail = message
-        .filter(|m| !m.is_empty())
-        .map(|m| format!(": {m}"))
-        .unwrap_or_default();
-    ProviderError::ExecutionError(format!(
-        "The model stopped without producing a response (finishReason: {reason}{detail})"
-    ))
-}
-
 fn non_empty_array(value: Option<&Value>) -> Option<&Value> {
     value.filter(|v| v.as_array().is_some_and(|arr| !arr.is_empty()))
 }
@@ -586,35 +576,27 @@ pub fn response_to_message(response: Value) -> Result<Message> {
         }
     }
 
-    if content.is_empty() {
-        if let Some(ref ab) = abnormal {
-            if let Some(reason) = ab.finish_reason {
-                return Err(
-                    empty_abnormal_finish_error(reason, ab.finish_message.as_deref()).into(),
-                );
-            }
-        } else {
-            let usage_meta = response.get("usageMetadata");
-            let model = response.get("modelVersion").and_then(Value::as_str);
-            let response_id = response.get("responseId").and_then(Value::as_str);
-            let finish_reason = candidate.and_then(finish_reason);
-            let thoughts_tokens = usage_meta
-                .and_then(|u| u.get("thoughtsTokenCount"))
-                .and_then(Value::as_i64);
-            let candidates_tokens = usage_meta
-                .and_then(|u| u.get("candidatesTokenCount"))
-                .and_then(Value::as_i64);
-            tracing::warn!(
-                model,
-                response_id,
-                finish_reason,
-                parts_count,
-                had_thought_signature,
-                thoughts_tokens,
-                candidates_tokens,
-                "Google/Gemini response produced no content blocks"
-            );
-        }
+    if content.is_empty() && abnormal.is_none() {
+        let usage_meta = response.get("usageMetadata");
+        let model = response.get("modelVersion").and_then(Value::as_str);
+        let response_id = response.get("responseId").and_then(Value::as_str);
+        let finish_reason = candidate.and_then(finish_reason);
+        let thoughts_tokens = usage_meta
+            .and_then(|u| u.get("thoughtsTokenCount"))
+            .and_then(Value::as_i64);
+        let candidates_tokens = usage_meta
+            .and_then(|u| u.get("candidatesTokenCount"))
+            .and_then(Value::as_i64);
+        tracing::warn!(
+            model,
+            response_id,
+            finish_reason,
+            parts_count,
+            had_thought_signature,
+            thoughts_tokens,
+            candidates_tokens,
+            "Google/Gemini response produced no content blocks"
+        );
     }
 
     let mut message = Message::new(Role::Assistant, chrono::Utc::now().timestamp(), content);
@@ -684,7 +666,6 @@ where
         let stream_id = Uuid::new_v4().to_string();
         let mut incomplete_data: Option<String> = None;
         let mut last_finish_reason: Option<String> = None;
-        let mut last_abnormal_finish_message: Option<String> = None;
         let mut last_response_id: Option<String> = None;
         let mut output_token_limit_reached = false;
         // The finish reason can arrive after a function call. Hold the call and the
@@ -803,10 +784,6 @@ where
             if let Some(abnormal) = abnormal_response_metadata(&chunk) {
                 log_abnormal_response_entry(&abnormal);
                 logged_abnormal = true;
-                if abnormal.finish_reason.is_some() {
-                    last_abnormal_finish_message =
-                        abnormal.finish_message.as_deref().map(str::to_string);
-                }
                 if let Some(err) = refusal_from_abnormal(&abnormal) {
                     let refusal_reason = abnormal
                         .finish_reason
@@ -874,36 +851,25 @@ where
             Err::<(), _>(error)?;
         }
 
-        if let Some(mut usage) = final_usage {
-            if let Some(reason) = last_finish_reason.clone() {
-                usage.finish_reasons = Some(vec![reason]);
-            }
-            usage.response_id = last_response_id.clone();
-            yield (None, Some(usage));
+        if !emitted_content && !logged_abnormal {
+            tracing::warn!(
+                model = last_model.as_deref(),
+                response_id = last_response_id.as_deref(),
+                finish_reason = last_finish_reason.as_deref(),
+                parts_count,
+                had_thought_signature,
+                thoughts_tokens = last_thoughts_tokens,
+                candidates_tokens = last_candidates_tokens,
+                "Google/Gemini stream produced no content blocks"
+            );
         }
 
-        if !emitted_content {
-            if let Some(reason) = last_finish_reason
-                .as_deref()
-                .filter(|r| is_abnormal_finish_reason(r))
-            {
-                Err::<(), ProviderError>(empty_abnormal_finish_error(
-                    reason,
-                    last_abnormal_finish_message.as_deref(),
-                ))?;
+        if let Some(mut usage) = final_usage {
+            if let Some(reason) = last_finish_reason {
+                usage.finish_reasons = Some(vec![reason]);
             }
-            if !logged_abnormal {
-                tracing::warn!(
-                    model = last_model.as_deref(),
-                    response_id = last_response_id.as_deref(),
-                    finish_reason = last_finish_reason.as_deref(),
-                    parts_count,
-                    had_thought_signature,
-                    thoughts_tokens = last_thoughts_tokens,
-                    candidates_tokens = last_candidates_tokens,
-                    "Google/Gemini stream produced no content blocks"
-                );
-            }
+            usage.response_id = last_response_id;
+            yield (None, Some(usage));
         }
     }
 }
@@ -2552,7 +2518,7 @@ data: [DONE]"#;
     }
 
     #[tokio::test]
-    async fn test_streaming_empty_abnormal_finish_reason_returns_error() {
+    async fn test_streaming_empty_abnormal_finish_reason_preserves_usage_for_retry() {
         use futures::StreamExt;
 
         let lines = vec![Ok(
@@ -2561,26 +2527,20 @@ data: [DONE]"#;
         let stream = Box::pin(futures::stream::iter(lines));
         let mut msg_stream = std::pin::pin!(response_to_streaming_message(stream));
         let mut usage_seen = None;
-        let mut err_seen = None;
         while let Some(item) = msg_stream.next().await {
-            match item {
-                Ok((None, Some(usage))) => usage_seen = Some(usage),
-                Ok(_) => {}
-                Err(err) => err_seen = Some(err),
+            let (msg, usage) = item.expect(
+                "non-content-filter abnormal finish should let EmptyResponseOperation retry",
+            );
+            assert!(msg.is_none());
+            if usage.is_some() {
+                usage_seen = usage;
             }
         }
-        assert!(usage_seen.is_some());
-        let provider_err = err_seen
-            .expect("empty MALFORMED_FUNCTION_CALL should surface as error")
-            .downcast::<ProviderError>()
-            .expect("should be ProviderError");
-        match provider_err {
-            ProviderError::ExecutionError(msg) => {
-                assert!(msg.contains("MALFORMED_FUNCTION_CALL"));
-                assert!(msg.contains("bad call"));
-            }
-            other => panic!("expected ProviderError::ExecutionError, got {other:?}"),
-        }
+        let usage = usage_seen.expect("usage should be yielded with finish_reasons");
+        assert_eq!(
+            usage.finish_reasons,
+            Some(vec!["MALFORMED_FUNCTION_CALL".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -2616,11 +2576,7 @@ data: [DONE]"#;
         let empty_malformed = response_to_message(json!({
             "candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}]
         }))
-        .expect_err("empty abnormal finish should return error")
-        .downcast::<ProviderError>()
-        .expect("should be ProviderError");
-        assert!(
-            matches!(empty_malformed, ProviderError::ExecutionError(m) if m.contains("MALFORMED_FUNCTION_CALL"))
-        );
+        .expect("non-content-filter abnormal finish returns empty message for retry");
+        assert!(empty_malformed.content.is_empty());
     }
 }

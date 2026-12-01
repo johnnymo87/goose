@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use goose_agent::subagent::{SubagentOutcome, SubagentUpdate};
-use goose_providers::base::{MessageStream, Provider};
-use goose_providers::conversation::token_usage::{ProviderUsage, Usage};
-use goose_providers::errors::ProviderError;
-use goose_providers::model::ModelConfig;
+use oi_kit_agent::subagent::{SubagentOutcome, SubagentUpdate};
+use oi_kit_providers::base::{MessageStream, Provider};
+use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::model::ModelConfig;
 use rmcp::model::{CallToolRequestParams, Tool};
 use serial_test::serial;
 use tempfile::TempDir;
@@ -47,12 +47,13 @@ impl Provider for UncachedGeminiProvider {
     ) -> Result<MessageStream, ProviderError> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         let tool = if self.final_answer_from.is_some_and(|from| n >= from) {
-            CallToolRequestParams::new("recipe__final_output").with_arguments(
-                serde_json::json!({"summary": "done"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            )
+            CallToolRequestParams::new(oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME)
+                .with_arguments(
+                    serde_json::json!({"summary": "done"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
         } else {
             CallToolRequestParams::new("nosuch__tool")
         };
@@ -120,11 +121,11 @@ async fn run_stuck_delegate(final_answer_from: Option<usize>) -> Run {
         author: None,
         parameters: None,
         response: Some(crate::recipe::Response {
-            json_schema: Some(serde_json::json!({
+            json_schema: serde_json::json!({
                 "type": "object",
                 "properties": {"summary": {"type": "string"}},
                 "required": ["summary"]
-            })),
+            }),
         }),
         sub_recipes: None,
         retry: None,
