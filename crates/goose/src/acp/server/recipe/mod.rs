@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: expose render_recipe to session_settings.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -286,7 +287,7 @@ impl AcpConnection {
         Ok(RecipeToYamlResponse { yaml })
     }
 
-    fn render_recipe(
+    pub(super) fn render_recipe(
         &self,
         recipe: &Recipe,
         recipe_dir: &Path,

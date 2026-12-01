@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: compaction failure messages are recognisable as turn errors; skip proactive compaction when rolling memory is active.
 //! Compacts the conversation when it outgrows the context window.
 //!
 //! In-band compaction asks for the summary through the normal inference step on
@@ -431,6 +432,16 @@ impl CompactionOperation {
                     let mut shown = error.clone();
                     shown.id = None;
                     shown.metadata.user_visible = true;
+                    if kind == MessageErrorKind::Other {
+                        for content in &mut shown.content {
+                            if let MessageContent::Error(err) = content {
+                                if !err.message.starts_with(COMPACTION_FAILURE_PREFIX) {
+                                    err.message =
+                                        format!("{COMPACTION_FAILURE_PREFIX}{}", err.message);
+                                }
+                            }
+                        }
+                    }
                     effects.push(E::from(emit.message(shown)));
                 }
                 return applied(effects);

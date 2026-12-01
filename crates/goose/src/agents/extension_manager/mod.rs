@@ -150,6 +150,14 @@ impl ExtensionHost<ExtensionConfig> for GooseExtensionHost {
             .unwrap_or(crate::config::DEFAULT_EXTENSION_TIMEOUT)
     }
 
+    fn startup_timeout(&self) -> Option<Duration> {
+        Config::global()
+            .get_goose_extension_startup_timeout()
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs)
+    }
+
     fn resolve_command(&self, cmd: &str) -> PathBuf {
         SearchPaths::builder()
             .with_npm()

@@ -18,9 +18,9 @@ use goose::providers::base::{stream_from_single_message, MessageStream, Provider
 use goose::recipe::Recipe;
 use goose::session::extension_data::{EnabledExtensionsState, ExtensionState};
 use goose::session::session_manager::{Session, SessionManager, SessionType};
-use goose_providers::conversation::token_usage::{ProviderUsage, Usage};
-use goose_providers::errors::ProviderError;
-use goose_providers::model::ModelConfig;
+use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::model::ModelConfig;
 use rmcp::model::{CallToolRequestParams, Role, Tool};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -1060,7 +1060,7 @@ async fn test_tool_not_advertised_when_recipe_response_configured() -> Result<()
         .build()
         .unwrap();
     recipe.response = Some(goose::recipe::Response {
-        json_schema: Some(serde_json::json!({ "type": "object" })),
+        json_schema: serde_json::json!({ "type": "object" }),
     });
     ctx.services
         .session_manager
@@ -1214,7 +1214,7 @@ async fn test_list_tools_self_compact_and_recipe_rules() -> Result<()> {
         "extension-scoped list_tools must not include self_compact_and_resume"
     );
 
-    // Recipe with response schema: recipe__final_output offered, self_compact_and_resume suppressed
+    // Recipe with response schema: final_output offered, self_compact_and_resume suppressed
     let recipe = Recipe::from_content(
         "title: t\ndescription: d\nprompt: p\nresponse:\n  json_schema:\n    type: object\n",
     )?;
@@ -1229,8 +1229,8 @@ async fn test_list_tools_self_compact_and_recipe_rules() -> Result<()> {
     assert!(
         recipe_tools
             .iter()
-            .any(|t| t.name == "recipe__final_output"),
-        "recipe__final_output must be listed when recipe has response schema"
+            .any(|t| t.name == oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME),
+        "final_output must be listed when recipe has response schema"
     );
     assert!(
         !recipe_tools

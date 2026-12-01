@@ -7,8 +7,7 @@ use async_trait::async_trait;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Role, Tool, ToolAnnotations};
 use tracing_futures::Instrument;
 
-use crate::agents::state_machine::ops_llm::{chat_span, record_chat_usage};
-use crate::agents::state_machine::ops_toolcalling::request_was_advertised;
+use crate::agents::state_machine::ops_llm::chat_span;
 use crate::agents::state_machine::{
     applied, assistant_turn_count, ends_turn, messages_since_kickoff, not_applicable, yielded,
     yielded_with, Emitter, GooseEffect, Operation, OperationResult,
@@ -22,8 +21,9 @@ use crate::conversation::Conversation;
 use crate::providers::base::Provider;
 use crate::session::session_manager::SessionType;
 use crate::session::Session;
-use goose_agent::max_turns::MAX_TURNS_MESSAGE;
-use goose_providers::model::ModelConfig;
+use oi_kit_agent::inference::record_chat_usage;
+use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
+use oi_kit_providers::model::ModelConfig;
 
 pub const SELF_COMPACT_TOOL_NAME: &str = "self_compact_and_resume";
 pub const SELF_COMPACT_PROMPT_MAX_CHARS: usize = 16_000;
@@ -358,10 +358,10 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
                         new_messages.push(resume);
                         let new_conversation = Conversation::new_unvalidated(new_messages);
 
-                        return applied([GooseEffect::CompactConversation {
-                            conversation: new_conversation,
-                            usage: Some(compaction.usage),
-                        }]);
+                        return applied([
+                            GooseEffect::RecordUsage(Box::new(compaction.usage)),
+                            GooseEffect::CompactConversation(new_conversation),
+                        ]);
                     }
                     Err(err) => {
                         span.record("error.type", "compaction_error");
@@ -397,7 +397,6 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
                         .tool_call
                         .as_ref()
                         .is_ok_and(|call| call.name == SELF_COMPACT_TOOL_NAME)
-                    && request_was_advertised(messages, request)
             })
             .cloned()
             .collect();
@@ -721,7 +720,7 @@ pub(crate) mod tests {
             _system_prompt: &str,
             _messages: &[Message],
             _tools: &[Tool],
-        ) -> Result<crate::providers::base::MessageStream, goose_providers::errors::ProviderError>
+        ) -> Result<crate::providers::base::MessageStream, oi_kit_providers::errors::ProviderError>
         {
             unimplemented!()
         }
