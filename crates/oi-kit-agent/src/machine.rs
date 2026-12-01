@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: add skip_proactive_compaction hook to MachineSession for rolling memory.
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},

@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: attach abnormal finishReason note to empty assistant replies so EmptyResponseOperation retries and surfaces it.
 //! Provider inference operation for the unrolled agent loop.
 
 use std::collections::HashSet;
@@ -639,6 +640,32 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
             if empty_output && !emit.cancel_token().is_cancelled() {
                 let mut message = Message::assistant();
                 attach_operation_logs(&mut message, &mut operation_logs);
+                let abnormal_finish = self
+                    .output()
+                    .usage
+                    .last()
+                    .and_then(|u| u.finish_reasons.as_ref())
+                    .and_then(|reasons| reasons.last())
+                    .filter(|r| {
+                        !matches!(
+                            r.as_str(),
+                            "STOP"
+                                | "stop"
+                                | "end_turn"
+                                | "tool_use"
+                                | "tool_calls"
+                                | "tool-calls"
+                                | "FINISH_REASON_UNSPECIFIED"
+                        )
+                    })
+                    .cloned();
+                if let Some(reason) = abnormal_finish {
+                    message.metadata.set_operation_note(
+                        crate::empty_response::RESPONSE_RECOVERY_OPERATION,
+                        crate::empty_response::ABNORMAL_FINISH_REASON_NOTE,
+                        serde_json::json!(reason),
+                    );
+                }
                 self.output().accumulator = Conversation::new_unvalidated([message]);
             }
             if !hide_response {
