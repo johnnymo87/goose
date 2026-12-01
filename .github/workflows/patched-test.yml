@@ -240,7 +240,13 @@ jobs:
             "agents::cache_miss_breaker::tests::breaker_ignores_non_gemini_and_models_never_seen_caching" \
             "agents::cache_miss_breaker::delegate_tests::cache_miss_breaker_stops_a_stuck_gemini_delegate_and_tells_the_lead" \
             "agents::cache_miss_breaker::delegate_tests::cache_miss_breaker_lets_a_final_answer_through_on_the_trip_step" \
-            "agents::cache_miss_breaker::delegate_tests::cache_miss_breaker_off_leaves_a_stuck_delegate_running"
+            "agents::cache_miss_breaker::delegate_tests::cache_miss_breaker_off_leaves_a_stuck_delegate_running" \
+            "agents::state_machine::tests::provider_lifecycle::thinking_only_response_is_prompted_to_continue" \
+            "agents::state_machine::tests::provider_lifecycle::thinking_only_response_with_whitespace_is_prompted_to_continue" \
+            "agents::state_machine::tests::provider_lifecycle::persistent_thinking_only_responses_surface_a_message" \
+            "agents::state_machine::tests::provider_lifecycle::mixed_empty_and_thinking_only_responses_share_retry_budget" \
+            "agents::state_machine::tests::provider_lifecycle::thinking_only_recovery_is_bounded_for_agent_only_kickoffs" \
+            "agents::state_machine::tests::provider_lifecycle::thinking_only_response_after_successful_tool_call_is_prompted_to_continue"
 
           run_exact_tests --release -p goose --features "$F" --test self_compact -- \
             "test_happy_path_self_compact" \
@@ -297,7 +303,16 @@ jobs:
             "formats::anthropic::tests::test_streaming_thinking_and_text" \
             "formats::anthropic::tests::test_streaming_thinking_from_start_block_without_signature" \
             "formats::anthropic::tests::test_streaming_thinking_text_then_tool_call" \
-            "formats::anthropic::tests::test_streaming_redacted_thinking"
+            "formats::anthropic::tests::test_streaming_redacted_thinking" \
+            "formats::google::tests::test_abnormal_response_ignores_normal_stop" \
+            "formats::google::tests::test_abnormal_response_detects_prompt_feedback_block" \
+            "formats::google::tests::test_abnormal_response_detects_abnormal_finish_reason" \
+            "formats::google::tests::test_abnormal_response_truncates_long_finish_message" \
+            "formats::google::tests::test_streaming_prompt_feedback_block_returns_refusal" \
+            "formats::google::tests::test_streaming_content_filter_finish_reason_returns_refusal" \
+            "formats::google::tests::test_streaming_empty_abnormal_finish_reason_returns_error" \
+            "formats::google::tests::test_streaming_abnormal_finish_reason_with_thinking_does_not_error" \
+            "formats::google::tests::test_response_to_message_refusal_and_empty_abnormal_finish"
 
           run_exact_tests --release -p goose-cli --lib -- \
             "session::builder::tests::resume_keeps_saved_cache_ttl_when_config_absent"
