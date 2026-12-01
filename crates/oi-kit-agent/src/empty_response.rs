@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: retry empty responses with abnormal finishReason even after a successful tool call, and include the reason in the exhausted fallback message.
 use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent};
@@ -15,6 +16,7 @@ const OPERATION: &str = "empty_response";
 const RETRY_MESSAGE: &str = "The model returned an empty response. Try again.";
 pub const RESPONSE_RECOVERY_OPERATION: &str = "response_recovery";
 pub const RESPONSE_RECOVERY_RETRIED: &str = "retried";
+pub const ABNORMAL_FINISH_REASON_NOTE: &str = "abnormal_finish_reason";
 pub const EMPTY_RESPONSE_MESSAGE: &str =
     "The model returned an empty response. Please resend your message to continue.";
 
@@ -78,12 +80,23 @@ where
         {
             return not_applicable();
         }
+        let abnormal_finish_reason = messages
+            .last()
+            .and_then(|message| {
+                message
+                    .metadata
+                    .operation_note(RESPONSE_RECOVERY_OPERATION, ABNORMAL_FINISH_REASON_NOTE)
+            })
+            .and_then(serde_json::Value::as_str);
+
         let before_reply = &messages[..messages.len() - 1];
         let end = before_reply
             .iter()
             .rposition(|message| !is_hidden_note(message))
             .map_or(0, |index| index + 1);
-        if ends_with_successful_tool_response(&before_reply[..end]) {
+        if abnormal_finish_reason.is_none()
+            && ends_with_successful_tool_response(&before_reply[..end])
+        {
             return not_applicable();
         }
 
@@ -97,7 +110,13 @@ where
             return applied([retry.into()]);
         }
 
-        let fallback = emit.message(Message::assistant().with_text(EMPTY_RESPONSE_MESSAGE));
+        let fallback_text = match abnormal_finish_reason {
+            Some(reason) => format!(
+                "The model returned an empty response (finish reason: {reason}). Please resend your message to continue."
+            ),
+            None => EMPTY_RESPONSE_MESSAGE.to_string(),
+        };
+        let fallback = emit.message(Message::assistant().with_text(fallback_text));
         applied([fallback.into()])
     }
 }
