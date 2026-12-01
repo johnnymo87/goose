@@ -217,8 +217,8 @@ impl Breaker {
         // Message-first: the tool requests seen since the last usage are this step's.
         let step_wants_tools =
             std::mem::take(&mut self.step_wants_tools) && self.order == Some(Order::MessageFirst);
-        let all_tools_answered =
-            step_wants_tools && std::mem::take(&mut self.step_pending_tools).is_empty();
+        let pending_empty = std::mem::take(&mut self.step_pending_tools).is_empty();
+        let all_tools_answered = step_wants_tools && pending_empty;
         if self.state == State::AwaitingToolResults {
             // Results never showed up as a message; do not let another call through.
             return self.stop();

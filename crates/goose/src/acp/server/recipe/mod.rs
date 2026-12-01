@@ -287,7 +287,7 @@ impl AcpConnection {
         Ok(RecipeToYamlResponse { yaml })
     }
 
-    pub(super) fn render_recipe(
+    fn render_recipe(
         &self,
         recipe: &Recipe,
         recipe_dir: &Path,
