@@ -793,7 +793,9 @@ impl StateMachineServices {
                     .recipe
                     .as_ref()
                     .and_then(|r| r.response.clone())
-                    .map(crate::agents::final_output_tool::FinalOutputTool::try_new)
+                    .map(|response| {
+                        oi_kit_agent::final_output::FinalOutputTool::try_new(response.json_schema)
+                    })
                     .transpose();
                 let has_final_output = match final_output {
                     Ok(Some(fot)) => {

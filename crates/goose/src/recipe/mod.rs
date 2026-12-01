@@ -112,7 +112,7 @@ pub struct Settings {
     pub max_turns: Option<usize>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_effort: Option<goose_providers::thinking::ThinkingEffort>,
+    pub thinking_effort: Option<oi_kit_providers::thinking::ThinkingEffort>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -853,7 +853,7 @@ isGlobal: true"#;
             Recipe::from_content(valid_content).expect("valid thinking_effort should parse");
         assert_eq!(
             recipe.settings.as_ref().and_then(|s| s.thinking_effort),
-            Some(goose_providers::thinking::ThinkingEffort::High)
+            Some(oi_kit_providers::thinking::ThinkingEffort::High)
         );
 
         let content = r#"{

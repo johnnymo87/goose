@@ -3,12 +3,12 @@ use agent_client_protocol::schema::v1::Meta;
 
 use super::{AcpConnection, ResultExt};
 use crate::acp::custom_requests::{EmptyResponse, SetSessionSettingsRequest};
-use crate::agents::final_output_tool::FinalOutputTool;
 use crate::recipe::build_recipe::{build_recipe_from_template, RecipeError};
 use crate::recipe::local_recipes::get_recipe_library_dir;
 use crate::recipe::validate_recipe::validate_recipe_template_from_content;
 use crate::recipe::Recipe;
 use crate::session::{Session, SessionType};
+use oi_kit_agent::final_output::FinalOutputTool;
 
 const CACHE_TTLS: [&str; 2] = ["5m", "1h"];
 
@@ -71,7 +71,7 @@ fn recipe_to_store(
     };
 
     if let Some(response) = recipe.response.clone() {
-        FinalOutputTool::try_new(response).map_err(invalid_recipe)?;
+        FinalOutputTool::try_new(response.json_schema).map_err(invalid_recipe)?;
     }
     Ok(recipe)
 }
@@ -191,6 +191,37 @@ impl AcpConnection {
             .internal_err_ctx("Failed to persist recipe to session")?;
 
         Ok(EmptyResponse {})
+    }
+
+    async fn render_stored_recipe_template(
+        &self,
+        session: &mut Session,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let Some(recipe) = &session.recipe else {
+            return Ok(());
+        };
+        let yaml = recipe.to_yaml().internal_err()?;
+        if session.session_type == SessionType::Scheduled
+            || !(yaml.contains("{{") || yaml.contains("{%"))
+        {
+            return Ok(());
+        }
+        let Some(rendered) = self.render_recipe(
+            recipe,
+            &crate::recipe::local_recipes::get_recipe_library_dir(true),
+            session.user_recipe_values.clone().unwrap_or_default(),
+        )?
+        else {
+            return Ok(());
+        };
+        self.services
+            .session_manager
+            .update(&session.id)
+            .recipe(Some(rendered))
+            .apply()
+            .await
+            .internal_err_ctx("Failed to persist rendered recipe to session")?;
+        Ok(())
     }
 }
 

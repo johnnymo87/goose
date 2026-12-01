@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: skip proactive compaction when rolling memory is active.
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Result;

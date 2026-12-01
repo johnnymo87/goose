@@ -5,7 +5,7 @@
 #[cfg(unix)]
 #[tokio::test]
 async fn test_mcp_client_startup_timeout_stdio_kills_process_group() {
-    use crate::agents::mcp_startup_timeout::tests::{
+    use crate::mcp::startup_timeout::tests::{
         assert_dies, assert_startup_timeout_message, hung_server_ctx, read_pid,
     };
     use std::time::Duration;
@@ -43,7 +43,7 @@ async fn test_mcp_client_startup_timeout_stdio_kills_process_group() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_mcp_client_startup_timeout_stdio_abandoned_start_kills_process_group() {
-    use crate::agents::mcp_startup_timeout::tests::{assert_dies, hung_server_ctx, read_pid};
+    use crate::mcp::startup_timeout::tests::{assert_dies, hung_server_ctx, read_pid};
     use std::time::Duration;
 
     let temp_dir = tempfile::tempdir().unwrap();
