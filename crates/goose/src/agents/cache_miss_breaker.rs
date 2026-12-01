@@ -26,10 +26,10 @@
 //! `GOOSE_CACHE_MISS_BREAKER_STEPS` and `GOOSE_CACHE_MISS_BREAKER_MIN_CONTEXT`
 //! override the thresholds.
 
-use crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME;
 use crate::agents::AgentEvent;
 use crate::conversation::message::{Message, MessageContent};
-use goose_providers::conversation::token_usage::ProviderUsage;
+use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
+use oi_kit_providers::conversation::token_usage::ProviderUsage;
 use rmcp::model::Role;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -148,6 +148,9 @@ pub struct Breaker {
     order: Option<Order>,
     /// Message-first only: the current step asked for a tool other than final output.
     step_wants_tools: bool,
+    /// Message-first only: non-final tool request IDs from the current step
+    /// that have not yet had a ToolResponse emitted before usage arrives.
+    step_pending_tools: HashSet<String>,
     /// Wait for the trip step's tool results before stopping (the state machine
     /// runs a step's tools concurrently with reporting its usage; the legacy loop
     /// has already finished them by the time it yields the usage).
@@ -176,6 +179,7 @@ impl Breaker {
             model: String::new(),
             order: None,
             step_wants_tools: false,
+            step_pending_tools: HashSet::new(),
             defer_to_tool_results: false,
             state: State::Watching,
         }
@@ -213,6 +217,8 @@ impl Breaker {
         // Message-first: the tool requests seen since the last usage are this step's.
         let step_wants_tools =
             std::mem::take(&mut self.step_wants_tools) && self.order == Some(Order::MessageFirst);
+        let all_tools_answered =
+            step_wants_tools && std::mem::take(&mut self.step_pending_tools).is_empty();
         if self.state == State::AwaitingToolResults {
             // Results never showed up as a message; do not let another call through.
             return self.stop();
@@ -239,6 +245,9 @@ impl Breaker {
         }
         if self.state == State::Tripped && step_wants_tools && self.defer_to_tool_results {
             // Still cold, and this step asked for tools after a text-only trip.
+            if all_tools_answered {
+                return self.stop();
+            }
             self.state = State::AwaitingToolResults;
             return Verdict::Continue;
         }
@@ -262,7 +271,7 @@ impl Breaker {
             self.state = State::Tripped;
             return Verdict::Continue;
         }
-        if self.defer_to_tool_results {
+        if self.defer_to_tool_results && !all_tools_answered {
             self.state = State::AwaitingToolResults;
             return Verdict::Continue;
         }
@@ -291,27 +300,44 @@ impl Breaker {
             };
         }
         if message.role != Role::Assistant {
+            for content in &message.content {
+                if let MessageContent::ToolResponse(resp) = content {
+                    self.step_pending_tools.remove(&resp.id);
+                }
+            }
             return Verdict::Continue;
         }
-        let wants_more = message.content.iter().any(|c| match c {
-            MessageContent::ToolRequest(req) => req
-                .tool_call
-                .as_ref()
-                .map_or(true, |call| call.name != FINAL_OUTPUT_TOOL_NAME),
-            _ => false,
-        });
-        if !wants_more {
+        let non_final_ids: Vec<&str> = message
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                MessageContent::ToolRequest(req)
+                    if req
+                        .tool_call
+                        .as_ref()
+                        .map_or(true, |call| call.name != FINAL_OUTPUT_TOOL_NAME) =>
+                {
+                    Some(req.id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if non_final_ids.is_empty() {
             return Verdict::Continue;
         }
         match self.state {
             State::Tripped if self.defer_to_tool_results => {
                 // Its usage, which follows, says whether the cache has recovered.
                 self.step_wants_tools = true;
+                self.step_pending_tools
+                    .extend(non_final_ids.into_iter().map(str::to_string));
                 Verdict::Continue
             }
             State::Tripped => self.stop(),
             _ => {
                 self.step_wants_tools = true;
+                self.step_pending_tools
+                    .extend(non_final_ids.into_iter().map(str::to_string));
                 Verdict::Continue
             }
         }
@@ -385,7 +411,7 @@ where
 pub(crate) fn stopped_outcome(
     error: &anyhow::Error,
     latest_turn: &[Message],
-) -> Option<goose_agent::subagent::SubagentOutcome> {
+) -> Option<oi_kit_agent::subagent::SubagentOutcome> {
     error.downcast_ref::<Stopped>()?;
     let message = error.to_string();
     let outcome = match last_assistant_text(latest_turn)
@@ -395,7 +421,7 @@ pub(crate) fn stopped_outcome(
         Some(text) => format!("{message}\n--- its last output ---\n{text}"),
         None => message,
     };
-    Some(goose_agent::subagent::SubagentOutcome::Failed(outcome))
+    Some(oi_kit_agent::subagent::SubagentOutcome::Failed(outcome))
 }
 
 /// Typed error so the foreground runner can recognise a breaker stop.
@@ -413,7 +439,7 @@ impl std::error::Error for Stopped {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goose_providers::conversation::token_usage::Usage;
+    use oi_kit_providers::conversation::token_usage::Usage;
 
     fn usage(model: &str, input: i64, read: i64) -> AgentEvent {
         let mut provider_usage = ProviderUsage::new(
@@ -654,6 +680,49 @@ mod tests {
             off.observe(&tool_call("developer__shell")),
             Verdict::Continue
         );
+    }
+
+    #[test]
+    fn deferred_breaker_waits_when_mixed_step_still_has_unanswered_tool() {
+        let mut b = Breaker::with_detector("child", Some(Detector::new(1, 1000)))
+            .deferring_to_tool_results();
+        b.observe(&usage("gemini-test-mixed", 2000, 1500));
+
+        // Step calls two tools: call-unadvertised (answered before usage) and call-real (pending).
+        let mixed_req = Message::assistant()
+            .with_tool_request(
+                "call-unadvertised",
+                Ok(rmcp::model::CallToolRequestParams::new("nosuch__tool")),
+            )
+            .with_tool_request(
+                "call-real",
+                Ok(rmcp::model::CallToolRequestParams::new("developer__shell")),
+            );
+        assert_eq!(
+            b.observe(&AgentEvent::Message(mixed_req)),
+            Verdict::Continue
+        );
+        let unadvertised_resp = Message::user().with_tool_response(
+            "call-unadvertised",
+            Ok(rmcp::model::CallToolResult::error(Vec::new())),
+        );
+        assert_eq!(
+            b.observe(&AgentEvent::Message(unadvertised_resp)),
+            Verdict::Continue
+        );
+        // Usage trips, but call-real is still pending, so breaker must defer.
+        assert_eq!(
+            b.observe(&usage("gemini-test-mixed", 2000, 0)),
+            Verdict::Continue
+        );
+        assert!(!b.stopped());
+        // Once call-real's result arrives, breaker stops.
+        let real_resp = Message::user().with_tool_response(
+            "call-real",
+            Ok(rmcp::model::CallToolResult::success(Vec::new())),
+        );
+        assert_eq!(b.observe(&AgentEvent::Message(real_resp)), Verdict::Stop);
+        assert!(b.stopped());
     }
 }
 
