@@ -275,7 +275,8 @@ jobs:
             "test_session_settings_set_activates_cold_session" \
             "test_prompt_max_turns_bounds_run" \
             "test_session_settings_idempotent_prompts_byte_identical" \
-            "test_session_settings_templated_recipe_renders_consistently"
+            "test_session_settings_templated_recipe_renders_consistently" \
+            "test_session_settings_without_recipe_does_not_rerender_stored_recipe"
 
           run_exact_tests --release -p goose --features "$F" --test rolling_memory -- \
             "rolling_fold_happens_and_next_call_sees_memory_plus_tail" \
@@ -294,7 +295,8 @@ jobs:
             "mcp::startup_timeout::tests::test_mcp_client_startup_timeout_discover_lifecycle" \
             "mcp::startup_timeout::tests::test_mcp_client_startup_timeout_initialize_lifecycle" \
             "mcp::stdio::startup_tests::test_mcp_client_startup_timeout_stdio_kills_process_group" \
-            "mcp::stdio::startup_tests::test_mcp_client_startup_timeout_stdio_abandoned_start_kills_process_group"
+            "mcp::stdio::startup_tests::test_mcp_client_startup_timeout_stdio_abandoned_start_kills_process_group" \
+            "inference::tests::abnormal_finish_reason_does_not_flag_normal_provider_finishes"
 
           run_exact_tests --release -p oi-kit-agent --test empty_response -- \
             "abnormal_finish_reason_after_successful_tool_retries_and_surfaces_reason"
