@@ -3007,7 +3007,7 @@ You review code."#;
     #[tokio::test]
     #[serial]
     async fn test_resolve_model_config_recipe_thinking_effort_overrides_parent_on_override() {
-        use goose_providers::thinking::ThinkingEffort;
+        use oi_kit_providers::thinking::ThinkingEffort;
 
         let _env = env_lock::lock_env([
             ("GOOSE_CONTEXT_LIMIT", None::<&str>),
@@ -3047,7 +3047,7 @@ settings:
     #[tokio::test]
     #[serial]
     async fn test_resolve_model_config_recipe_thinking_effort_overrides_parent_on_clone() {
-        use goose_providers::thinking::ThinkingEffort;
+        use oi_kit_providers::thinking::ThinkingEffort;
 
         let _env = env_lock::lock_env([
             ("GOOSE_CONTEXT_LIMIT", None::<&str>),
@@ -3084,7 +3084,7 @@ settings:
     #[tokio::test]
     #[serial]
     async fn test_resolve_model_config_recipe_without_thinking_effort_inherits_parent() {
-        use goose_providers::thinking::ThinkingEffort;
+        use oi_kit_providers::thinking::ThinkingEffort;
 
         let _env = env_lock::lock_env([
             ("GOOSE_CONTEXT_LIMIT", None::<&str>),
@@ -3113,7 +3113,7 @@ settings:
 
     #[test]
     fn test_recipe_yaml_thinking_effort_parsing() {
-        use goose_providers::thinking::ThinkingEffort;
+        use oi_kit_providers::thinking::ThinkingEffort;
 
         let valid_yaml = r#"
 version: "1.0.0"

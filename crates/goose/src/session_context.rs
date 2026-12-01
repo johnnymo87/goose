@@ -117,7 +117,7 @@ pub(crate) fn parse_header_names(
 pub(crate) fn session_headers_request_builder(
     session_headers: Vec<HeaderName>,
     parent_header: Option<HeaderName>,
-) -> goose_providers::api_client::RequestBuilderDecorator {
+) -> oi_kit_providers::api_client::RequestBuilderDecorator {
     std::sync::Arc::new(move |request| {
         let (client, request) = request.build_split();
         let mut request = request?;
@@ -285,7 +285,7 @@ mod tests {
     }
 
     fn build_with(
-        decorate: &goose_providers::api_client::RequestBuilderDecorator,
+        decorate: &oi_kit_providers::api_client::RequestBuilderDecorator,
     ) -> reqwest::Request {
         decorate(
             reqwest::Client::new()
