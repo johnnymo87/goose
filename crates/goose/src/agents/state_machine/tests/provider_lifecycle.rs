@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: test thinking-only recovery after a successful tool call.
 use anyhow::Result;
 
 use super::calculator_extension::{named_values, value, ADD, ADD_VALUES};
@@ -527,6 +528,23 @@ async fn thinking_only_recovery_is_bounded_for_agent_only_kickoffs() -> Result<(
             "The model finished thinking but did not produce an answer",
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn thinking_only_response_after_successful_tool_call_is_prompted_to_continue() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+
+    api.on("run calculator").call(ADD, value(1));
+    api.on("result: 1")
+        .reasoning("I have the tool result and am planning the next step")
+        .times(1);
+    api.on("did not produce an answer")
+        .reply("continued after tool call");
+
+    let result = pipeline.run(["run calculator"]).await?;
+    assert_eq!(api.call_count(), 3);
+    result.assert_message(-1, Agent, "continued after tool call");
     Ok(())
 }
 
