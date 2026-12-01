@@ -646,18 +646,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                     .last()
                     .and_then(|u| u.finish_reasons.as_ref())
                     .and_then(|reasons| reasons.last())
-                    .filter(|r| {
-                        !matches!(
-                            r.as_str(),
-                            "STOP"
-                                | "stop"
-                                | "end_turn"
-                                | "tool_use"
-                                | "tool_calls"
-                                | "tool-calls"
-                                | "FINISH_REASON_UNSPECIFIED"
-                        )
-                    })
+                    .filter(|r| is_abnormal_finish_reason(r))
                     .cloned();
                 if let Some(reason) = abnormal_finish {
                     message.metadata.set_operation_note(
@@ -676,6 +665,30 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
         .instrument(span)
         .await
     }
+}
+
+fn is_abnormal_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason.to_ascii_uppercase().as_str(),
+        "MALFORMED_FUNCTION_CALL"
+            | "UNEXPECTED_TOOL_CALL"
+            | "TOO_MANY_TOOL_CALLS"
+            | "OTHER"
+            | "MAX_TOKENS"
+            | "LENGTH"
+            | "CONTENT_FILTER"
+            | "SAFETY"
+            | "PROHIBITED_CONTENT"
+            | "RECITATION"
+            | "BLOCKLIST"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "REFUSAL"
+            | "INCOMPLETE"
+            | "FAILED"
+            | "MODEL_CONTEXT_WINDOW_EXCEEDED"
+    )
 }
 
 #[cfg(test)]
@@ -722,5 +735,46 @@ mod tests {
     #[test]
     fn whitespace_only_text_is_an_empty_response() {
         assert!(is_empty_response(&Message::assistant().with_text(" \n\t ")));
+    }
+
+    #[test]
+    fn abnormal_finish_reason_does_not_flag_normal_provider_finishes() {
+        for normal in [
+            "STOP",
+            "stop",
+            "end_turn",
+            "completed",
+            "stop_sequence",
+            "pause_turn",
+            "tool_use",
+            "tool_calls",
+            "tool-calls",
+            "FINISH_REASON_UNSPECIFIED",
+        ] {
+            assert!(
+                !is_abnormal_finish_reason(normal),
+                "expected normal finish reason: {normal}"
+            );
+        }
+        for abnormal in [
+            "MALFORMED_FUNCTION_CALL",
+            "UNEXPECTED_TOOL_CALL",
+            "TOO_MANY_TOOL_CALLS",
+            "OTHER",
+            "MAX_TOKENS",
+            "length",
+            "content_filter",
+            "SAFETY",
+            "PROHIBITED_CONTENT",
+            "RECITATION",
+            "refusal",
+            "incomplete",
+            "failed",
+        ] {
+            assert!(
+                is_abnormal_finish_reason(abnormal),
+                "expected abnormal finish reason: {abnormal}"
+            );
+        }
     }
 }
