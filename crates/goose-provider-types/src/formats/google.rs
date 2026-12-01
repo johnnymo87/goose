@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: surface Gemini content-filter refusals, abnormal empty finishes, and log abnormal/empty responses.
 use crate::conversation::token_usage::{ProviderUsage, Usage};
 use crate::documents::{
     document_media_type_is_supported, unsupported_document_text, UNSUPPORTED_MEDIA_TYPE_REASON,
@@ -376,30 +377,237 @@ fn process_response_part_impl(
     }
 }
 
+const MAX_LOG_MESSAGE_CHARS: usize = 300;
+
+fn truncate_log_message(text: &str) -> Cow<'_, str> {
+    if text.chars().nth(MAX_LOG_MESSAGE_CHARS).is_some() {
+        let mut truncated: String = text.chars().take(MAX_LOG_MESSAGE_CHARS).collect();
+        truncated.push('…');
+        Cow::Owned(truncated)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AbnormalGoogleResponse<'a> {
+    block_reason: Option<&'a str>,
+    block_reason_message: Option<Cow<'a, str>>,
+    finish_reason: Option<&'a str>,
+    finish_message: Option<Cow<'a, str>>,
+    safety_ratings: Option<&'a Value>,
+    model: Option<&'a str>,
+    response_id: Option<&'a str>,
+}
+
+fn is_abnormal_block_reason(reason: &str) -> bool {
+    !matches!(
+        reason,
+        "BLOCK_REASON_UNSPECIFIED" | "BLOCKED_REASON_UNSPECIFIED"
+    )
+}
+
+fn is_abnormal_finish_reason(reason: &str) -> bool {
+    !matches!(reason, "STOP" | "FINISH_REASON_UNSPECIFIED")
+}
+
+fn is_content_filter_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "SAFETY"
+            | "PROHIBITED_CONTENT"
+            | "RECITATION"
+            | "BLOCKLIST"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+    )
+}
+
+fn refusal_from_abnormal(abnormal: &AbnormalGoogleResponse<'_>) -> Option<ProviderError> {
+    if let Some(reason) = abnormal.block_reason {
+        let detail = abnormal
+            .block_reason_message
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(": {m}"))
+            .unwrap_or_default();
+        return Some(ProviderError::Refusal {
+            details: format!(
+                "The response was blocked by the provider's content filter (promptFeedback.blockReason: {reason}{detail})."
+            ),
+            category: Some(reason.to_string()),
+        });
+    }
+    if let Some(reason) = abnormal
+        .finish_reason
+        .filter(|r| is_content_filter_finish_reason(r))
+    {
+        let detail = abnormal
+            .finish_message
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(": {m}"))
+            .unwrap_or_default();
+        return Some(ProviderError::Refusal {
+            details: format!(
+                "The response was blocked by the provider's content filter (finishReason: {reason}{detail})."
+            ),
+            category: Some(reason.to_string()),
+        });
+    }
+    None
+}
+
+fn empty_abnormal_finish_error(reason: &str, message: Option<&str>) -> ProviderError {
+    let detail = message
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(": {m}"))
+        .unwrap_or_default();
+    ProviderError::ExecutionError(format!(
+        "The model stopped without producing a response (finishReason: {reason}{detail})"
+    ))
+}
+
+fn non_empty_array(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|v| v.as_array().is_some_and(|arr| !arr.is_empty()))
+}
+
+fn abnormal_response_metadata(payload: &Value) -> Option<AbnormalGoogleResponse<'_>> {
+    let prompt_feedback = payload.get("promptFeedback");
+    let block_reason = prompt_feedback
+        .and_then(|pf| pf.get("blockReason"))
+        .and_then(Value::as_str)
+        .filter(|r| is_abnormal_block_reason(r));
+    let block_reason_message = block_reason.and_then(|_| {
+        prompt_feedback
+            .and_then(|pf| pf.get("blockReasonMessage"))
+            .and_then(Value::as_str)
+            .map(truncate_log_message)
+    });
+
+    let candidate = payload
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first());
+    let finish_reason = candidate
+        .and_then(|c| c.get("finishReason"))
+        .and_then(Value::as_str)
+        .filter(|r| is_abnormal_finish_reason(r));
+    let finish_message = finish_reason.and_then(|_| {
+        candidate
+            .and_then(|c| c.get("finishMessage"))
+            .and_then(Value::as_str)
+            .map(truncate_log_message)
+    });
+
+    if block_reason.is_none() && finish_reason.is_none() {
+        return None;
+    }
+
+    let safety_ratings = block_reason
+        .and_then(|_| non_empty_array(prompt_feedback.and_then(|pf| pf.get("safetyRatings"))))
+        .or_else(|| {
+            finish_reason
+                .and_then(|_| non_empty_array(candidate.and_then(|c| c.get("safetyRatings"))))
+        });
+
+    Some(AbnormalGoogleResponse {
+        block_reason,
+        block_reason_message,
+        finish_reason,
+        finish_message,
+        safety_ratings,
+        model: payload.get("modelVersion").and_then(Value::as_str),
+        response_id: payload.get("responseId").and_then(Value::as_str),
+    })
+}
+
+fn log_abnormal_response_entry(abnormal: &AbnormalGoogleResponse<'_>) {
+    let safety_ratings = abnormal.safety_ratings.map(|v| v.to_string());
+    tracing::warn!(
+        model = abnormal.model,
+        response_id = abnormal.response_id,
+        block_reason = abnormal.block_reason,
+        block_reason_message = abnormal.block_reason_message.as_deref(),
+        finish_reason = abnormal.finish_reason,
+        finish_message = abnormal.finish_message.as_deref(),
+        safety_ratings = safety_ratings.as_deref(),
+        "Google/Gemini response ended abnormally"
+    );
+}
+
 pub fn response_to_message(response: Value) -> Result<Message> {
     let role = Role::Assistant;
     let created = chrono::Utc::now().timestamp();
 
-    let parts = response
+    let abnormal = abnormal_response_metadata(&response);
+    if let Some(ref ab) = abnormal {
+        log_abnormal_response_entry(ab);
+        if let Some(err) = refusal_from_abnormal(ab) {
+            return Err(err.into());
+        }
+    }
+
+    let candidate = response
         .get("candidates")
         .and_then(|v| v.as_array())
-        .and_then(|c| c.first())
+        .and_then(|c| c.first());
+    let parts = candidate
         .and_then(|c| c.get("content"))
         .and_then(|c| c.get("parts"))
         .and_then(|p| p.as_array());
 
-    let Some(parts) = parts else {
-        return Ok(Message::new(role, created, Vec::new()));
-    };
-
     let mut content = Vec::new();
     let mut last_signature: Option<String> = None;
+    let mut parts_count = 0usize;
+    let mut had_thought_signature = false;
 
-    for part in parts {
-        if let Some(msg_content) = process_response_part_impl(part, &mut last_signature) {
-            content.push(msg_content);
+    if let Some(parts) = parts {
+        parts_count = parts.len();
+        for part in parts {
+            if part.get("thoughtSignature").is_some() {
+                had_thought_signature = true;
+            }
+            if let Some(msg_content) = process_response_part_impl(part, &mut last_signature) {
+                content.push(msg_content);
+            }
         }
     }
+
+    if content.is_empty() {
+        if let Some(ref ab) = abnormal {
+            if let Some(reason) = ab.finish_reason {
+                return Err(
+                    empty_abnormal_finish_error(reason, ab.finish_message.as_deref()).into(),
+                );
+            }
+        } else {
+            let usage_meta = response.get("usageMetadata");
+            let model = response.get("modelVersion").and_then(Value::as_str);
+            let response_id = response.get("responseId").and_then(Value::as_str);
+            let finish_reason = candidate
+                .and_then(|c| c.get("finishReason"))
+                .and_then(Value::as_str);
+            let thoughts_tokens = usage_meta
+                .and_then(|u| u.get("thoughtsTokenCount"))
+                .and_then(Value::as_i64);
+            let candidates_tokens = usage_meta
+                .and_then(|u| u.get("candidatesTokenCount"))
+                .and_then(Value::as_i64);
+            tracing::warn!(
+                model,
+                response_id,
+                finish_reason,
+                parts_count,
+                had_thought_signature,
+                thoughts_tokens,
+                candidates_tokens,
+                "Google/Gemini response produced no content blocks"
+            );
+        }
+    }
+
     Ok(Message::new(role, created, content))
 }
 
@@ -465,7 +673,15 @@ where
         let stream_id = Uuid::new_v4().to_string();
         let mut incomplete_data: Option<String> = None;
         let mut last_finish_reason: Option<String> = None;
+        let mut last_abnormal_finish_message: Option<String> = None;
         let mut last_response_id: Option<String> = None;
+        let mut last_model: Option<String> = None;
+        let mut last_thoughts_tokens: Option<i64> = None;
+        let mut last_candidates_tokens: Option<i64> = None;
+        let mut emitted_content = false;
+        let mut logged_abnormal = false;
+        let mut parts_count = 0usize;
+        let mut had_thought_signature = false;
 
         while let Some(line_result) = stream.next().await {
             let line = line_result?;
@@ -542,8 +758,50 @@ where
                 }
             }
 
+            if let Some(usage_meta) = chunk.get("usageMetadata") {
+                if let Some(t) = usage_meta
+                    .get("thoughtsTokenCount")
+                    .and_then(Value::as_i64)
+                {
+                    last_thoughts_tokens = Some(t);
+                }
+                if let Some(c) = usage_meta
+                    .get("candidatesTokenCount")
+                    .and_then(Value::as_i64)
+                {
+                    last_candidates_tokens = Some(c);
+                }
+            }
+
+            if let Some(model) = chunk.get("modelVersion").and_then(|v| v.as_str()) {
+                last_model = Some(model.to_string());
+            }
+
             if let Some(response_id) = chunk.get("responseId").and_then(|v| v.as_str()) {
                 last_response_id = Some(response_id.to_string());
+            }
+
+            if let Some(abnormal) = abnormal_response_metadata(&chunk) {
+                log_abnormal_response_entry(&abnormal);
+                logged_abnormal = true;
+                if abnormal.finish_reason.is_some() {
+                    last_abnormal_finish_message =
+                        abnormal.finish_message.as_deref().map(str::to_string);
+                }
+                if let Some(err) = refusal_from_abnormal(&abnormal) {
+                    let refusal_reason = abnormal
+                        .finish_reason
+                        .or(abnormal.block_reason)
+                        .map(str::to_string);
+                    if let Some(mut usage) = final_usage.take() {
+                        if let Some(reason) = refusal_reason {
+                            usage.finish_reasons = Some(vec![reason]);
+                        }
+                        usage.response_id = last_response_id.clone();
+                        yield (None, Some(usage));
+                    }
+                    Err::<(), ProviderError>(err)?;
+                }
             }
 
             let candidate = chunk
@@ -563,8 +821,13 @@ where
                 .and_then(|p| p.as_array());
 
             if let Some(parts) = parts {
+                parts_count += parts.len();
                 for part in parts {
+                    if part.get("thoughtSignature").is_some() {
+                        had_thought_signature = true;
+                    }
                     if let Some(content) = process_response_part_impl(part, &mut last_signature) {
+                        emitted_content = true;
                         let message = Message::new(
                             Role::Assistant,
                             chrono::Utc::now().timestamp(),
@@ -577,11 +840,35 @@ where
         }
 
         if let Some(mut usage) = final_usage {
-            if let Some(reason) = last_finish_reason {
+            if let Some(reason) = last_finish_reason.clone() {
                 usage.finish_reasons = Some(vec![reason]);
             }
-            usage.response_id = last_response_id;
+            usage.response_id = last_response_id.clone();
             yield (None, Some(usage));
+        }
+
+        if !emitted_content {
+            if let Some(reason) = last_finish_reason
+                .as_deref()
+                .filter(|r| is_abnormal_finish_reason(r))
+            {
+                Err::<(), ProviderError>(empty_abnormal_finish_error(
+                    reason,
+                    last_abnormal_finish_message.as_deref(),
+                ))?;
+            }
+            if !logged_abnormal {
+                tracing::warn!(
+                    model = last_model.as_deref(),
+                    response_id = last_response_id.as_deref(),
+                    finish_reason = last_finish_reason.as_deref(),
+                    parts_count,
+                    had_thought_signature,
+                    thoughts_tokens = last_thoughts_tokens,
+                    candidates_tokens = last_candidates_tokens,
+                    "Google/Gemini stream produced no content blocks"
+                );
+            }
         }
     }
 }
@@ -1956,5 +2243,228 @@ data: [DONE]"#;
         let payload = create_request(&config, "system", &[], &[]).unwrap();
 
         assert!(payload["generationConfig"].get("temperature").is_none());
+    }
+
+    #[test]
+    fn test_abnormal_response_ignores_normal_stop() {
+        let normal = json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                "finishReason": "STOP",
+                "safetyRatings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "probability": "NEGLIGIBLE"}]
+            }],
+            "modelVersion": "gemini-4-neon",
+            "responseId": "resp-1"
+        });
+        assert_eq!(abnormal_response_metadata(&normal), None);
+
+        let unspecified = json!({
+            "promptFeedback": {"blockReason": "BLOCK_REASON_UNSPECIFIED"},
+            "candidates": [{"finishReason": "FINISH_REASON_UNSPECIFIED"}]
+        });
+        assert_eq!(abnormal_response_metadata(&unspecified), None);
+    }
+
+    #[test]
+    fn test_abnormal_response_detects_prompt_feedback_block() {
+        let blocked = json!({
+            "promptFeedback": {
+                "blockReason": "PROHIBITED_CONTENT",
+                "blockReasonMessage": "blocked by policy",
+                "safetyRatings": [{"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "blocked": true}]
+            },
+            "modelVersion": "gemini-4-neon",
+            "responseId": "resp-2"
+        });
+        let abnormal = abnormal_response_metadata(&blocked).expect("should detect prompt block");
+        assert_eq!(abnormal.block_reason, Some("PROHIBITED_CONTENT"));
+        assert_eq!(
+            abnormal.block_reason_message.as_deref(),
+            Some("blocked by policy")
+        );
+        assert_eq!(abnormal.finish_reason, None);
+        assert!(abnormal.safety_ratings.is_some());
+        assert_eq!(abnormal.model, Some("gemini-4-neon"));
+        assert_eq!(abnormal.response_id, Some("resp-2"));
+    }
+
+    #[test]
+    fn test_abnormal_response_detects_abnormal_finish_reason() {
+        for reason in [
+            "SAFETY",
+            "PROHIBITED_CONTENT",
+            "MALFORMED_FUNCTION_CALL",
+            "MAX_TOKENS",
+            "OTHER",
+        ] {
+            let chunk = json!({
+                "candidates": [{
+                    "finishReason": reason,
+                    "finishMessage": "stopped early",
+                    "safetyRatings": [{"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH"}]
+                }],
+                "modelVersion": "gemini-4-neon",
+                "responseId": "resp-3"
+            });
+            let abnormal =
+                abnormal_response_metadata(&chunk).expect("should detect abnormal finishReason");
+            assert_eq!(abnormal.finish_reason, Some(reason));
+            assert_eq!(abnormal.finish_message.as_deref(), Some("stopped early"));
+            assert_eq!(abnormal.block_reason, None);
+            assert!(abnormal.safety_ratings.is_some());
+        }
+    }
+
+    #[test]
+    fn test_abnormal_response_truncates_long_finish_message() {
+        let long_msg = "x".repeat(MAX_LOG_MESSAGE_CHARS + 50);
+        let chunk = json!({
+            "candidates": [{
+                "finishReason": "MALFORMED_FUNCTION_CALL",
+                "finishMessage": long_msg,
+            }]
+        });
+        let abnormal = abnormal_response_metadata(&chunk).expect("should detect malformed call");
+        let msg = abnormal.finish_message.as_deref().unwrap();
+        assert_eq!(msg.chars().count(), MAX_LOG_MESSAGE_CHARS + 1);
+        assert!(msg.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn test_streaming_prompt_feedback_block_returns_refusal() {
+        use futures::StreamExt;
+
+        let lines = vec![Ok(
+            r#"data: {"promptFeedback":{"blockReason":"PROHIBITED_CONTENT","blockReasonMessage":"policy block"},"usageMetadata":{"promptTokenCount":100,"totalTokenCount":100},"modelVersion":"gemini-4-neon","responseId":"resp-4"}"#.to_string(),
+        )];
+        let stream = Box::pin(futures::stream::iter(lines));
+        let mut msg_stream = std::pin::pin!(response_to_streaming_message(stream));
+        let mut usage_seen = None;
+        let mut err_seen = None;
+        while let Some(item) = msg_stream.next().await {
+            match item {
+                Ok((None, Some(usage))) => usage_seen = Some(usage),
+                Ok(_) => {}
+                Err(err) => err_seen = Some(err),
+            }
+        }
+        let usage = usage_seen.expect("usage should flush before refusal error");
+        assert_eq!(
+            usage.finish_reasons,
+            Some(vec!["PROHIBITED_CONTENT".to_string()])
+        );
+        let provider_err = err_seen
+            .expect("prompt block should surface as error")
+            .downcast::<ProviderError>()
+            .expect("should be ProviderError");
+        match provider_err {
+            ProviderError::Refusal { details, category } => {
+                assert!(details.contains("PROHIBITED_CONTENT"));
+                assert!(details.contains("policy block"));
+                assert_eq!(category.as_deref(), Some("PROHIBITED_CONTENT"));
+            }
+            other => panic!("expected ProviderError::Refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_streaming_content_filter_finish_reason_returns_refusal() {
+        use futures::StreamExt;
+
+        let lines = vec![Ok(
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":5,"totalTokenCount":55},"modelVersion":"gemini-4-neon","responseId":"resp-5"}"#.to_string(),
+        )];
+        let stream = Box::pin(futures::stream::iter(lines));
+        let mut msg_stream = std::pin::pin!(response_to_streaming_message(stream));
+        let mut err_seen = None;
+        while let Some(item) = msg_stream.next().await {
+            if let Err(err) = item {
+                err_seen = Some(err);
+            }
+        }
+        let provider_err = err_seen
+            .expect("SAFETY finish should surface as error")
+            .downcast::<ProviderError>()
+            .expect("should be ProviderError");
+        match provider_err {
+            ProviderError::Refusal { details, category } => {
+                assert!(details.contains("SAFETY"));
+                assert_eq!(category.as_deref(), Some("SAFETY"));
+            }
+            other => panic!("expected ProviderError::Refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_streaming_empty_abnormal_finish_reason_returns_error() {
+        use futures::StreamExt;
+
+        let lines = vec![Ok(
+            r#"data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL","finishMessage":"bad call"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":200,"totalTokenCount":250},"modelVersion":"gemini-4-neon","responseId":"resp-6"}"#.to_string(),
+        )];
+        let stream = Box::pin(futures::stream::iter(lines));
+        let mut msg_stream = std::pin::pin!(response_to_streaming_message(stream));
+        let mut usage_seen = None;
+        let mut err_seen = None;
+        while let Some(item) = msg_stream.next().await {
+            match item {
+                Ok((None, Some(usage))) => usage_seen = Some(usage),
+                Ok(_) => {}
+                Err(err) => err_seen = Some(err),
+            }
+        }
+        assert!(usage_seen.is_some());
+        let provider_err = err_seen
+            .expect("empty MALFORMED_FUNCTION_CALL should surface as error")
+            .downcast::<ProviderError>()
+            .expect("should be ProviderError");
+        match provider_err {
+            ProviderError::ExecutionError(msg) => {
+                assert!(msg.contains("MALFORMED_FUNCTION_CALL"));
+                assert!(msg.contains("bad call"));
+            }
+            other => panic!("expected ProviderError::ExecutionError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_streaming_abnormal_finish_reason_with_thinking_does_not_error() {
+        use futures::StreamExt;
+
+        let lines = vec![Ok(
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"planning..."}]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":10,"totalTokenCount":60},"modelVersion":"gemini-4-neon","responseId":"resp-7"}"#.to_string(),
+        )];
+        let stream = Box::pin(futures::stream::iter(lines));
+        let mut msg_stream = std::pin::pin!(response_to_streaming_message(stream));
+        let mut saw_message = false;
+        while let Some(item) = msg_stream.next().await {
+            let (msg, _) = item
+                .expect("thinking-only MALFORMED_FUNCTION_CALL should let ThinkingRecovery retry");
+            if msg.is_some() {
+                saw_message = true;
+            }
+        }
+        assert!(saw_message);
+    }
+
+    #[test]
+    fn test_response_to_message_refusal_and_empty_abnormal_finish() {
+        let refusal = response_to_message(json!({
+            "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}
+        }))
+        .expect_err("prompt block should return refusal")
+        .downcast::<ProviderError>()
+        .expect("should be ProviderError");
+        assert!(matches!(refusal, ProviderError::Refusal { .. }));
+
+        let empty_malformed = response_to_message(json!({
+            "candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}]
+        }))
+        .expect_err("empty abnormal finish should return error")
+        .downcast::<ProviderError>()
+        .expect("should be ProviderError");
+        assert!(
+            matches!(empty_malformed, ProviderError::ExecutionError(m) if m.contains("MALFORMED_FUNCTION_CALL"))
+        );
     }
 }
