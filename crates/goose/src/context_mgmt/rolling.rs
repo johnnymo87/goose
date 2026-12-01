@@ -1,13 +1,13 @@
 // Modified by Jonathan Mohrbacher, 2026: rolling memory pure planning; memory call; materialize fold; orchestrator.
-use crate::agents::final_output_tool::FINAL_OUTPUT_CONTINUATION_MESSAGE;
 use crate::conversation::message::{Message, MessageContentBlock, MessageMetadata};
 use crate::conversation::Conversation;
 use crate::session::{ExtensionData, Session, SessionManager};
-use goose_providers::base::Provider;
-use goose_providers::conversation::token_usage::{ProviderUsage, Usage};
-use goose_providers::errors::ProviderError;
-use goose_providers::model::ModelConfig;
-use goose_sdk_types::custom_requests::RollingMemoryDto;
+use goose_acp_types::custom_requests::RollingMemoryDto;
+use oi_kit_agent::final_output::FINAL_OUTPUT_CONTINUATION_MESSAGE;
+use oi_kit_providers::base::Provider;
+use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::model::ModelConfig;
 use rmcp::model::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2089,7 +2089,7 @@ mod tests {
             _system: &str,
             _messages: &[Message],
             _tools: &[rmcp::model::Tool],
-        ) -> Result<goose_providers::base::MessageStream, ProviderError> {
+        ) -> Result<oi_kit_providers::base::MessageStream, ProviderError> {
             Err(ProviderError::NotImplemented("stream not used".to_string()))
         }
 

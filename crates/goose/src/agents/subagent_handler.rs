@@ -2,8 +2,8 @@
 use crate::agents::platform_extensions::summon::subagent_policy;
 use crate::{
     agents::{
-        cache_miss_breaker,
-        state_machine::messages_since_kickoff, AgentEvent, SessionConfig, StateMachineServices,
+        cache_miss_breaker, state_machine::messages_since_kickoff, AgentEvent, SessionConfig,
+        StateMachineServices,
     },
     conversation::message::{ActionRequiredData, Message, MessageContent},
     prompt_template::render_template,

@@ -64,21 +64,6 @@ pub(crate) fn tool_pair_summarization_enabled() -> bool {
         .unwrap_or(false)
 }
 
-const CONVERSATION_CONTINUATION_TEXT: &str =
-    "Your context was compacted. The previous message contains a summary of the conversation so far.
-Do not mention that you read a summary or that conversation summarization occurred.
-Just continue the conversation naturally based on the summarized context.";
-
-const TOOL_LOOP_CONTINUATION_TEXT: &str =
-    "Your context was compacted. The previous message contains a summary of the conversation so far.
-Do not mention that you read a summary or that conversation summarization occurred.
-Continue calling tools as necessary to complete the task.";
-
-const MANUAL_COMPACT_CONTINUATION_TEXT: &str =
-    "Your context was compacted at the user's request. The previous message contains a summary of the conversation so far.
-Do not mention that you read a summary or that conversation summarization occurred.
-Just continue the conversation naturally based on the summarized context.";
-
 pub const SELF_COMPACT_CONTINUATION_TEXT: &str =
     "You compacted your own context. The previous message contains a summary of the conversation so far.\nThe next user message is the resumption prompt you wrote before compacting. Act on it.\nDo not mention that you read a summary or that conversation summarization occurred.";
 
@@ -176,7 +161,7 @@ pub async fn compact_messages_with_kind(
     conversation: &Conversation,
     kind: CompactionKind,
 ) -> Result<CompactionResult> {
-    info!("Performing message compaction");
+    tracing::info!("Performing message compaction");
 
     let messages = conversation.messages();
 

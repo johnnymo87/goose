@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: add startup_timeout hook to ExtensionHost.
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
-use goose_sdk_types::custom_requests::{SourceEntry, SourceType};
+use goose_acp_types::custom_requests::{SourceEntry, SourceType};
 
 use super::scan_recipes_from_dir;
 use crate::agents::StateMachineServices;
@@ -210,7 +210,7 @@ mod tests {
         })?;
         let mut parent = crate::session::Session {
             provider_name: Some("openai".to_string()),
-            model_config: Some(goose_providers::model::ModelConfig::new("test-model")),
+            model_config: Some(oi_kit_providers::model::ModelConfig::new("test-model")),
             ..Default::default()
         };
         EnabledExtensionsState::new(vec![platform("summon", &[]), platform("developer", &[])])
@@ -594,7 +594,7 @@ mod tests {
 
     async fn run_delegate(extensions: Vec<ExtensionConfig>) -> String {
         use futures::StreamExt;
-        use goose_agent::subagent::{SubagentOutcome, SubagentUpdate};
+        use oi_kit_agent::subagent::{SubagentOutcome, SubagentUpdate};
 
         let dir = TempDir::new().unwrap();
         let services = StateMachineServices::for_tool_tests(dir.path().to_path_buf());
@@ -622,7 +622,7 @@ mod tests {
             .update(&id)
             .recipe(Some(delegate))
             .provider_name("openai")
-            .model_config(goose_providers::model::ModelConfig::new("test-model"))
+            .model_config(oi_kit_providers::model::ModelConfig::new("test-model"))
             .parent_session_id(Some(parent.id.clone()))
             .apply()
             .await

@@ -642,6 +642,8 @@ impl ToolExecution {
         &self,
         calls: Vec<(ToolRequest, ToolCallResult)>,
         session: &Session,
+        conversation: &Conversation,
+        hint_working_dir: &Path,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
         let calls = calls
@@ -651,7 +653,12 @@ impl ToolExecution {
                 (request, result)
             })
             .collect();
-        let (actions, response) = self.batch.run(calls, emit).await?;
+        let (actions, mut response) = self.batch.run(calls, emit).await?;
+        crate::agents::state_machine::subdirectory_hints::deliver_subdirectory_hints(
+            &mut response,
+            conversation,
+            hint_working_dir,
+        );
         emit.emit(AgentEvent::Message(response.user_visible_content()));
         applied(actions.into_iter().chain([response]).map(GooseEffect::from))
     }

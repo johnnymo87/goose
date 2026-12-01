@@ -261,3 +261,55 @@ async fn successful_tool_completion_before_context_does_not_retry() -> Result<()
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn abnormal_finish_reason_after_successful_tool_retries_and_surfaces_reason() -> Result<()> {
+    use oi_kit_agent::empty_response::{ABNORMAL_FINISH_REASON_NOTE, RESPONSE_RECOVERY_OPERATION};
+
+    let mut empty_malformed = Message::assistant();
+    empty_malformed.metadata.set_operation_note(
+        RESPONSE_RECOVERY_OPERATION,
+        ABNORMAL_FINISH_REASON_NOTE,
+        serde_json::json!("MALFORMED_FUNCTION_CALL"),
+    );
+
+    let conversation = Conversation::new_unvalidated([
+        Message::user().with_text("hello"),
+        Message::user().with_tool_response("call", Ok(CallToolResult::success(Vec::new()))),
+        empty_malformed.clone(),
+    ]);
+    let operation: &dyn Operation<(), Message> = &EmptyResponseOperation;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let emit = Emitter::new(tx, CancellationToken::new());
+
+    let result = operation.run(&(), &conversation, &emit).await?;
+    assert!(matches!(result, OperationResult::Applied(_)));
+
+    let mut retried = Message::user().with_text("retry").agent_only();
+    retried.metadata.set_operation_note(
+        RESPONSE_RECOVERY_OPERATION,
+        oi_kit_agent::empty_response::RESPONSE_RECOVERY_RETRIED,
+        serde_json::json!(true),
+    );
+    let exhausted = Conversation::new_unvalidated([
+        Message::user().with_text("hello"),
+        Message::user().with_tool_response("call", Ok(CallToolResult::success(Vec::new()))),
+        empty_malformed.clone(),
+        retried.clone(),
+        empty_malformed.clone(),
+        retried.clone(),
+        empty_malformed.clone(),
+        retried,
+        empty_malformed,
+    ]);
+    let result = operation.run(&(), &exhausted, &emit).await?;
+    let OperationResult::Applied(step) = result else {
+        panic!("expected exhausted fallback");
+    };
+    let text = step.effects[0].as_concat_text();
+    assert!(
+        text.contains("MALFORMED_FUNCTION_CALL"),
+        "fallback should name the finish reason, got: {text}"
+    );
+    Ok(())
+}
