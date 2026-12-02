@@ -231,6 +231,13 @@ pub async fn compact_messages_with_kind(
     };
 
     let messages_to_compact = messages.as_slice();
+    let summarizable = Conversation::new_unvalidated(
+        messages_to_compact
+            .iter()
+            .filter(|msg| !msg.is_turn_context())
+            .cloned(),
+    )
+    .agent_visible_messages();
 
     let model = RefCompactionModel {
         provider,
@@ -245,7 +252,7 @@ pub async fn compact_messages_with_kind(
         &model,
         Some(&GooseTokenEstimator),
         &templates,
-        messages_to_compact,
+        &summarizable,
     )
     .await?;
 
@@ -680,6 +687,7 @@ mod tests {
     struct MockProvider {
         message: Message,
         config: ModelConfig,
+        captured_systems: std::sync::Mutex<Vec<String>>,
     }
 
     impl MockProvider {
@@ -698,7 +706,12 @@ mod tests {
                     supports_vision: None,
                     request_headers: None,
                 },
+                captured_systems: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn captured_systems(&self) -> Vec<String> {
+            self.captured_systems.lock().unwrap().clone()
         }
     }
 
@@ -711,10 +724,14 @@ mod tests {
         async fn stream(
             &self,
             _model_config: &ModelConfig,
-            _system: &str,
+            system: &str,
             _messages: &[Message],
             _tools: &[Tool],
         ) -> Result<MessageStream, ProviderError> {
+            self.captured_systems
+                .lock()
+                .unwrap()
+                .push(system.to_string());
             let message = self.message.clone();
             let usage = ProviderUsage::new("mock-model".to_string(), Usage::default());
             Ok(stream_from_single_message(message, usage))
@@ -976,5 +993,60 @@ mod tests {
             !preserved_user,
             "Manual compaction must not preserve user prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn self_compact_summarizes_only_agent_visible_non_turn_context_messages() {
+        let provider = MockProvider::new(Message::assistant().with_text("new summary"), 100_000);
+        let archived_user = Message::user()
+            .with_text("ARCHIVED_HISTORY_SENTINEL")
+            .with_metadata(MessageMetadata::user_only());
+        let prior_summary = Message::user()
+            .with_text("PRIOR_SUMMARY_SENTINEL")
+            .with_metadata(MessageMetadata::agent_only().with_compaction_summary());
+        let turn_context = Message::user()
+            .with_text("TURN_CONTEXT_SENTINEL")
+            .with_metadata(MessageMetadata::agent_only().with_turn_context());
+        let active_user = Message::user().with_text("ACTIVE_USER_SENTINEL");
+        let active_assistant = Message::assistant().with_text("ACTIVE_ASSISTANT_SENTINEL");
+
+        let conversation = Conversation::new_unvalidated(vec![
+            archived_user,
+            prior_summary,
+            turn_context,
+            active_user,
+            active_assistant,
+        ]);
+        let model_config = provider.config.clone();
+
+        let compaction = compact_messages_with_kind(
+            &provider,
+            &model_config,
+            "test-session-id",
+            &conversation,
+            CompactionKind::SelfRequested,
+        )
+        .await
+        .unwrap();
+
+        let systems = provider.captured_systems();
+        assert_eq!(systems.len(), 1);
+        let prompt = &systems[0];
+        assert!(
+            !prompt.contains("ARCHIVED_HISTORY_SENTINEL"),
+            "agent-invisible archived history must not be sent to the summarizer"
+        );
+        assert!(
+            !prompt.contains("TURN_CONTEXT_SENTINEL"),
+            "turn-context messages must not be sent to the summarizer"
+        );
+        assert!(prompt.contains("PRIOR_SUMMARY_SENTINEL"));
+        assert!(prompt.contains("ACTIVE_USER_SENTINEL"));
+        assert!(prompt.contains("ACTIVE_ASSISTANT_SENTINEL"));
+
+        // Archived history remains in the stored conversation, still agent-invisible.
+        assert!(compaction.conversation.messages().iter().any(|m| {
+            !m.is_agent_visible() && m.as_concat_text().contains("ARCHIVED_HISTORY_SENTINEL")
+        }));
     }
 }
