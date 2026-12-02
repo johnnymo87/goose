@@ -633,7 +633,11 @@ def renames_between(repo: Repo, base: str, target: str) -> dict[str, str]:
     parts = out.split("\0")
     if parts and parts[-1] == "":
         parts.pop()
-    return {parts[i + 1]: parts[i + 2] for i in range(0, len(parts) - 2, 3)}
+    return {
+        parts[i + 1]: parts[i + 2]
+        for i in range(0, len(parts) - 2, 3)
+        if not parts[i + 2].startswith(".github/workflows/")
+    }
 
 
 def rewrite_diff_paths(diff: str, renames: dict[str, str]) -> str:
