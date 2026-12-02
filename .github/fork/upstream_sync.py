@@ -625,10 +625,61 @@ def prepare(out: str) -> dict:
     return plan
 
 
-def patch_id(repo: Repo, sha: str) -> Optional[str]:
-    diff = run(["git", "diff-tree", "-p", "-U0", "--no-commit-id", sha, "--", ".", ":!Cargo.lock"], cwd=repo.dir).stdout
+def renames_between(repo: Repo, base: str, target: str) -> dict[str, str]:
+    out = run(
+        ["git", "diff", "-z", "-M", "-l0", "--diff-filter=R", "--name-status", base, target],
+        cwd=repo.dir,
+    ).stdout
+    parts = out.split("\0")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return {parts[i + 1]: parts[i + 2] for i in range(0, len(parts) - 2, 3)}
+
+
+def rewrite_diff_paths(diff: str, renames: dict[str, str]) -> str:
+    """Map file paths in unified diff headers through `renames` (old -> new).
+
+    Only rewrites file header lines (between `diff --git` and the first `@@`), never hunk bodies.
+    """
+    if not renames:
+        return diff
+    out: list[str] = []
+    in_header = False
+    for line in diff.splitlines(keepends=True):
+        if line.startswith("diff --git a/"):
+            in_header = True
+            body = line[len("diff --git "):].rstrip("\r\n")
+            eol = line[len("diff --git ") + len(body):]
+            mid = len(body) // 2
+            if len(body) % 2 == 1 and body[mid] == " " and body[:mid].startswith("a/") and body[mid + 1:].startswith("b/"):
+                a_path = body[2:mid]
+                b_path = body[mid + 3:]
+                if a_path == b_path:
+                    mapped = renames.get(a_path, a_path)
+                    line = f"diff --git a/{mapped} b/{mapped}{eol}"
+        elif in_header:
+            if line.startswith("@@ "):
+                in_header = False
+            elif line.startswith("--- a/") or line.startswith("+++ b/"):
+                prefix = line[:6]
+                raw = line[6:].rstrip("\r\n")
+                eol = line[6 + len(raw):]
+                mapped = renames.get(raw.rstrip("\t"), raw.rstrip("\t"))
+                tab = "\t" if " " in mapped else ""
+                line = f"{prefix}{mapped}{tab}{eol}"
+        out.append(line)
+    return "".join(out)
+
+
+def patch_id(repo: Repo, sha: str, renames: Optional[dict[str, str]] = None) -> Optional[str]:
+    diff = run(
+        ["git", "-c", "core.quotePath=false", "diff-tree", "--no-renames", "-p", "-U0", "--no-commit-id", sha, "--", ".", ":!Cargo.lock"],
+        cwd=repo.dir,
+    ).stdout
     if not diff.strip():
         return None
+    if renames:
+        diff = rewrite_diff_paths(diff, renames)
     out = subprocess.run(["git", "patch-id", "--stable"], cwd=repo.dir, input=diff, text=True, capture_output=True,
                          check=True).stdout.split()
     return out[0] if out else None
@@ -684,9 +735,10 @@ def validate(plan: dict, repo: Repo, prefix: str, fork: str) -> None:
             refuse(f"source {branch!r} on {base_v!r}")
         repo.fetch_tag(base_v)
         ref = repo.fetch_branch(branch)
+        renames = renames_between(repo, f"refs/tags/{base_v}", f"refs/tags/{target}")
         for c in repo.commits(f"{base_v}..{ref}"):
             known_subjects.add(c.subject)
-            pid = patch_id(repo, c.sha)
+            pid = patch_id(repo, c.sha, renames)
             if pid:
                 known_ids.add(pid)
 
