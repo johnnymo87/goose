@@ -274,6 +274,80 @@ class ValidateTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.check()
 
+    def _setup_rename_scenario(self, old_path="old/mod.rs", new_path="zzz/mod.rs",
+                               base_lines="fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n",
+                               patched_lines="fn a() {}\nfn b() { patched(); }\nfn c() {}\nfn d() {}\n"):
+        import os
+        self.g("checkout", "-q", "--detach", "v0.9.0")
+        os.makedirs(os.path.dirname(f"{self.dir}/{old_path}"), exist_ok=True)
+        with open(f"{self.dir}/{old_path}", "w") as f:
+            f.write(base_lines)
+        self.g("add", old_path)
+        self.g("commit", "-qm", "upstream adds file")
+        self.g("tag", "-f", "v0.9.0")
+
+        with open(f"{self.dir}/{old_path}", "w") as f:
+            f.write(patched_lines)
+        with open(f"{self.dir}/mid.txt", "w") as f:
+            f.write("mid\n")
+        self.g("add", old_path, "mid.txt")
+        self.g("commit", "-qm", "fork patch on file that will be renamed")
+        self.g("update-ref", "refs/remotes/fork/patched/v0.9.0", "HEAD")
+
+        self.g("checkout", "-q", "--detach", "v0.9.0")
+        os.makedirs(os.path.dirname(f"{self.dir}/{new_path}"), exist_ok=True)
+        self.g("mv", old_path, new_path)
+        self.g("commit", "-qm", f"upstream renames {old_path} -> {new_path}")
+        self.g("tag", "-f", "v1.0.0")
+
+    def test_a_renamed_file_patch_passes(self):
+        self._setup_rename_scenario()
+        self.g("cherry-pick", "refs/remotes/fork/patched/v0.9.0")
+        tip = self.g("rev-parse", "HEAD")
+        self.g("tag", "-f", "-a", "patched-1.0.0.0", "-m", "t", tip)
+        self.check(refspecs=[f"{tip}:refs/heads/patched/v1.0.0", "refs/tags/patched-1.0.0.0:refs/tags/patched-1.0.0.0"])
+
+    def test_a_known_hunk_redirected_to_an_unrenamed_path_is_refused(self):
+        self._setup_rename_scenario()
+        # Apply the exact same hunk to a different, unrelated file that is NOT the rename target.
+        with open(f"{self.dir}/evil.rs", "w") as f:
+            f.write("// unrelated file\nfn x() {}\nfn y() {}\nfn b() {}\nfn z() {}\nfn w() {}\n")
+        self.g("add", "evil.rs")
+        self.g("commit", "-qm", "upstream adds unrelated evil.rs")
+        self.g("tag", "-f", "v1.0.0")
+        with open(f"{self.dir}/evil.rs", "w") as f:
+            f.write("// unrelated file\nfn x() {}\nfn y() {}\nfn b() { patched(); }\nfn z() {}\nfn w() {}\n")
+        with open(f"{self.dir}/mid.txt", "w") as f:
+            f.write("mid\n")
+        self.g("add", "evil.rs", "mid.txt")
+        self.g("commit", "-qm", "fork patch on file that will be renamed")
+        tip = self.g("rev-parse", "HEAD")
+        self.g("tag", "-f", "-a", "patched-1.0.0.0", "-m", "t", tip)
+        with self.assertRaises(SystemExit):
+            self.check(refspecs=[f"{tip}:refs/heads/patched/v1.0.0", "refs/tags/patched-1.0.0.0:refs/tags/patched-1.0.0.0"])
+
+    def test_a_foreign_commit_on_a_renamed_file_is_refused(self):
+        self._setup_rename_scenario()
+        with open(f"{self.dir}/zzz/mod.rs", "w") as f:
+            f.write("fn a() {}\nfn b() { evil(); }\nfn c() {}\nfn d() {}\n")
+        self.g("add", "zzz/mod.rs")
+        self.g("commit", "-qm", "fork patch on file that will be renamed")
+        tip = self.g("rev-parse", "HEAD")
+        self.g("tag", "-f", "-a", "patched-1.0.0.0", "-m", "t", tip)
+        with self.assertRaises(SystemExit):
+            self.check(refspecs=[f"{tip}:refs/heads/patched/v1.0.0", "refs/tags/patched-1.0.0.0:refs/tags/patched-1.0.0.0"])
+
+    def test_renamed_path_with_spaces_and_header_like_hunk_lines_passes(self):
+        old_p = "old dir/a file.txt"
+        new_p = "new dir/a file.txt"
+        base = f"line 1\n-- a/{old_p}\nline 3\nline 4\n"
+        patched = f"line 1\n++ b/{old_p}\nline 3\nline 4\n"
+        self._setup_rename_scenario(old_path=old_p, new_path=new_p, base_lines=base, patched_lines=patched)
+        self.g("cherry-pick", "refs/remotes/fork/patched/v0.9.0")
+        tip = self.g("rev-parse", "HEAD")
+        self.g("tag", "-f", "-a", "patched-1.0.0.0", "-m", "t", tip)
+        self.check(refspecs=[f"{tip}:refs/heads/patched/v1.0.0", "refs/tags/patched-1.0.0.0:refs/tags/patched-1.0.0.0"])
+
 
 class ScrubTest(unittest.TestCase):
     def test_candidate_code_sees_no_credential(self):
