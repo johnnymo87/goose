@@ -348,6 +348,17 @@ class ValidateTest(unittest.TestCase):
         self.g("tag", "-f", "-a", "patched-1.0.0.0", "-m", "t", tip)
         self.check(refspecs=[f"{tip}:refs/heads/patched/v1.0.0", "refs/tags/patched-1.0.0.0:refs/tags/patched-1.0.0.0"])
 
+    def test_a_renamed_workflow_file_is_still_refused(self):
+        self._setup_rename_scenario(
+            old_path=".github/workflows/old.yml",
+            new_path=".github/workflows/new.yml",
+        )
+        self.g("cherry-pick", "refs/remotes/fork/patched/v0.9.0")
+        tip = self.g("rev-parse", "HEAD")
+        self.g("tag", "-f", "-a", "patched-1.0.0.0", "-m", "t", tip)
+        with self.assertRaises(SystemExit):
+            self.check(refspecs=[f"{tip}:refs/heads/patched/v1.0.0", "refs/tags/patched-1.0.0.0:refs/tags/patched-1.0.0.0"])
+
 
 class ScrubTest(unittest.TestCase):
     def test_candidate_code_sees_no_credential(self):
