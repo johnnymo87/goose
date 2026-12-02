@@ -128,6 +128,7 @@ jobs:
             "acp::server::tests::test_prompt_stop_reason_reports_max_turn_requests" \
             "context_mgmt::tests::self_compact_kind_selects_continuation_and_drops_preserved_prompt" \
             "context_mgmt::tests::manual_compact_kind_selects_continuation_and_drops_preserved_prompt" \
+            "context_mgmt::tests::self_compact_summarizes_only_agent_visible_non_turn_context_messages" \
             "agents::state_machine::ops_self_compact::tests::test_self_compact_tool_schema_and_annotations" \
             "agents::state_machine::ops_self_compact::tests::test_validate_self_compact_args_valid" \
             "agents::state_machine::ops_self_compact::tests::test_validate_self_compact_args_missing" \
