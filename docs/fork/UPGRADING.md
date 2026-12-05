@@ -208,6 +208,7 @@ As of patched-1.54.0.18:
 | 23 | recipe `settings.thinking_effort` | goose-roles | `goose --lib recipe_thinking_effort recipe_without_thinking_effort thinking_effort_parsing invalid_thinking_effort` |
 | 24 | Claude `thinking.display = summarized`. Expect to DROP it on any base >= v1.57.0 (upstream #13029). | honk thinking display | `goose-provider-types thinking_display summarized_thinking_round_trips test_create_request_adaptive_thinking test_create_request_enabled_thinking_with_budget` |
 | 25 | streamed Claude thinking deltas | honk thinking display | `goose-provider-types test_streaming_thinking test_streamed_thinking test_streaming_omitted_thinking test_streaming_redacted_thinking native_claude_thinking` |
+| 27 | conversation trash: truncate/replace soft-delete into `message_trash`; `trash_turn`/`restore_trash`/`list_trash`/`get_trash`; `conversationTrash: 1` capability. Tables are created outside the schema-version ladder (`CREATE TABLE IF NOT EXISTS`): never turn them into a numbered migration. | honk chat `/undo` and `/redo` (honk-9qf.55/.56) | `goose --lib session::conversation_trash acp::server::conversation_trash` |
 
 Every `goose` row runs with `--release --features "$F"`. The table is a map
 for orientation. When it disagrees with the two sources
