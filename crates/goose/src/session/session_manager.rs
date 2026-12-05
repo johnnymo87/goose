@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: register parent links for provider headers; truncate_conversation_from_message reports whether the message was found and clears stale context usage.
+// Modified by Jonathan Mohrbacher, 2026: register parent links for provider headers; truncate_conversation_from_message reports whether the message was found and clears stale context usage; truncate/replace move removed rows to the conversation trash and delete_session drops it, trash_turn/restore_trash/list_trash/get_trash.
 use crate::agents::Container;
 use crate::config::extensions::get_enabled_extensions_with_config;
 use crate::config::paths::Paths;
@@ -13,6 +13,7 @@ use crate::providers::base::CostSource;
 use crate::providers::base::Provider;
 use crate::recipe::validate_recipe::strip_unreferenced_parameters;
 use crate::recipe::Recipe;
+use crate::session::conversation_trash::{self, RestoreSummary, TrashBatch, TrashTurnSummary};
 use crate::session::export_markdown::export_session_to_markdown;
 use crate::session::extension_data::{EnabledExtensionsState, ExtensionData, ExtensionState};
 use crate::session::session_naming::{
@@ -661,6 +662,38 @@ impl SessionManager {
             .await
     }
 
+    /// Moves the turn `message_id` started into the conversation trash (see
+    /// `conversation_trash::trash_turn`).
+    pub async fn trash_turn(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        dry_run: bool,
+    ) -> Result<TrashTurnSummary> {
+        conversation_trash::trash_turn(self.storage.pool().await?, session_id, message_id, dry_run)
+            .await
+    }
+
+    pub async fn restore_trash(&self, session_id: &str, batch_id: &str) -> Result<RestoreSummary> {
+        conversation_trash::restore(self.storage.pool().await?, session_id, batch_id).await
+    }
+
+    pub async fn list_trash(
+        &self,
+        session_id: &str,
+        include_restored: bool,
+    ) -> Result<Vec<TrashBatch>> {
+        conversation_trash::list(self.storage.pool().await?, session_id, include_restored).await
+    }
+
+    pub async fn get_trash(
+        &self,
+        session_id: &str,
+        batch_id: &str,
+    ) -> Result<(TrashBatch, Vec<Message>)> {
+        conversation_trash::get(self.storage.pool().await?, session_id, batch_id).await
+    }
+
     async fn system_generated_name_update(
         &self,
         id: &str,
@@ -1164,8 +1197,11 @@ impl SessionStorage {
                         warn!("Failed to import some legacy sessions: {}", e);
                     }
                 }
+                conversation_trash::create_tables(&bootstrap).await?;
                 bootstrap.close().await;
-                Ok::<_, anyhow::Error>(Self::create_pool(&db_path, SqlitePoolOptions::new()))
+                let pool = Self::create_pool(&db_path, SqlitePoolOptions::new());
+                conversation_trash::spawn_startup_purge(pool.clone());
+                Ok::<_, anyhow::Error>(pool)
             })
             .await
     }
@@ -2300,6 +2336,29 @@ impl SessionStorage {
     ) -> Result<()> {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
+        let kept: std::collections::HashSet<&str> = conversation
+            .messages()
+            .iter()
+            .filter_map(|message| message.id.as_deref())
+            .collect();
+        let stored = sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT id, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
+        )
+        .bind(session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let dropped: Vec<i64> = stored
+            .iter()
+            .filter(|(_, message_id)| !message_id.as_deref().is_some_and(|id| kept.contains(id)))
+            .map(|(id, _)| *id)
+            .collect();
+        let reason = if conversation.is_empty() {
+            conversation_trash::REASON_CLEAR
+        } else {
+            conversation_trash::REASON_REPLACE
+        };
+        conversation_trash::move_rows(&mut tx, session_id, &dropped, reason, None, "").await?;
+
         sqlx::query("DELETE FROM messages WHERE session_id = ?")
             .bind(session_id)
             .execute(&mut *tx)
@@ -2658,6 +2717,8 @@ impl SessionStorage {
             .execute(&mut *tx)
             .await?;
 
+        conversation_trash::delete_session_trash(&mut tx, session_id).await?;
+
         sqlx::query("DELETE FROM sessions WHERE id = ?")
             .bind(session_id)
             .execute(&mut *tx)
@@ -2982,12 +3043,28 @@ impl SessionStorage {
 
     async fn truncate_conversation(&self, session_id: &str, timestamp: i64) -> Result<()> {
         let pool = self.pool().await?;
-        sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
-            .bind(session_id)
-            .bind(timestamp)
-            .execute(pool)
-            .await?;
-
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let removed = sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT id, message_id FROM messages WHERE session_id = ? AND created_timestamp >= ? ORDER BY created_timestamp, id",
+        )
+        .bind(session_id)
+        .bind(timestamp)
+        .fetch_all(&mut *tx)
+        .await?;
+        let row_ids: Vec<i64> = removed.iter().map(|(id, _)| *id).collect();
+        let first_message_id = removed
+            .first()
+            .and_then(|(_, message_id)| message_id.as_deref());
+        conversation_trash::move_rows(
+            &mut tx,
+            session_id,
+            &row_ids,
+            conversation_trash::REASON_TRUNCATE,
+            first_message_id,
+            "",
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3008,14 +3085,23 @@ impl SessionStorage {
         .await?;
 
         if let Some((boundary_id, boundary_timestamp)) = boundary {
-            sqlx::query(
-                "DELETE FROM messages WHERE session_id = ? AND (created_timestamp > ? OR (created_timestamp = ? AND id >= ?))",
+            let row_ids = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM messages WHERE session_id = ? AND (created_timestamp > ? OR (created_timestamp = ? AND id >= ?)) ORDER BY created_timestamp, id",
             )
             .bind(session_id)
             .bind(boundary_timestamp)
             .bind(boundary_timestamp)
             .bind(boundary_id)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
+            .await?;
+            conversation_trash::move_rows(
+                &mut tx,
+                session_id,
+                &row_ids,
+                conversation_trash::REASON_TRUNCATE_FROM_MESSAGE,
+                Some(message_id),
+                "",
+            )
             .await?;
 
             // The session's current usage describes the last provider call, whose context
