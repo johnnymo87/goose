@@ -416,6 +416,26 @@
       "responseType": "TruncateSessionConversationFromMessageResponse_unstable"
     },
     {
+      "method": "_goose/unstable/session/conversation/trash_turn",
+      "requestType": "TrashTurnRequest_unstable",
+      "responseType": "TrashTurnResponse_unstable"
+    },
+    {
+      "method": "_goose/unstable/session/conversation/restore_trash",
+      "requestType": "RestoreTrashRequest_unstable",
+      "responseType": "RestoreTrashResponse_unstable"
+    },
+    {
+      "method": "_goose/unstable/session/conversation/list_trash",
+      "requestType": "ListTrashRequest_unstable",
+      "responseType": "ListTrashResponse_unstable"
+    },
+    {
+      "method": "_goose/unstable/session/conversation/get_trash",
+      "requestType": "GetTrashRequest_unstable",
+      "responseType": "GetTrashResponse_unstable"
+    },
+    {
       "method": "_goose/unstable/session/project/update",
       "requestType": "UpdateSessionProjectRequest_unstable",
       "responseType": "EmptyResponse"

@@ -124,6 +124,30 @@ jobs:
             "acp::server::truncate_from_message::tests::message_id_from_meta_rejects_empty_or_non_string" \
             "acp::server::truncate_from_message::tests::agent_capabilities_advertise_truncate_from_message" \
             "session::session_manager::tests::test_truncate_conversation_from_message_keeps_same_second_previous_rows" \
+            "session::conversation_trash::tests::trash_turn_takes_one_turn_and_restore_is_byte_identical" \
+            "session::conversation_trash::tests::trash_turn_last_turn_runs_to_end" \
+            "session::conversation_trash::tests::restore_after_later_turns_lands_in_original_place" \
+            "session::conversation_trash::tests::same_second_order_survives_trash_and_restore" \
+            "session::conversation_trash::tests::restore_conflict_leaves_batch_untouched_and_refuses_twice" \
+            "session::conversation_trash::tests::restore_refuses_after_a_later_compaction" \
+            "session::conversation_trash::tests::delete_session_removes_its_trash" \
+            "session::conversation_trash::tests::final_output_nudge_does_not_start_a_turn" \
+            "session::conversation_trash::tests::dry_run_changes_nothing" \
+            "session::conversation_trash::tests::trash_turn_refusals" \
+            "session::conversation_trash::tests::trash_turn_refuses_across_compaction" \
+            "session::conversation_trash::tests::trash_turn_refuses_split_tool_pair" \
+            "session::conversation_trash::tests::cancelled_tool_call_without_result_is_fine" \
+            "session::conversation_trash::tests::trash_and_restore_clear_current_usage" \
+            "session::conversation_trash::tests::truncate_paths_move_rows_to_trash" \
+            "session::conversation_trash::tests::replace_conversation_trashes_only_dropped_rows" \
+            "session::conversation_trash::tests::list_trash_is_newest_first_and_hides_restored" \
+            "session::conversation_trash::tests::purge_removes_expired_batches_only" \
+            "session::conversation_trash::tests::new_batches_expire_after_retention" \
+            "session::conversation_trash::tests::trash_columns_cover_messages_columns" \
+            "session::conversation_trash::tests::trash_tables_are_created_without_a_schema_bump" \
+            "acp::server::conversation_trash::tests::agent_capabilities_advertise_conversation_trash" \
+            "acp::server::conversation_trash::tests::trash_errors_carry_kind_and_message" \
+            "acp::server::conversation_trash::tests::trash_and_restore_refuse_during_active_run" \
             "acp::turn_error::tests::only_the_max_turns_error_is_a_normal_stop" \
             "acp::server::tests::test_prompt_stop_reason_reports_max_turn_requests" \
             "context_mgmt::tests::self_compact_kind_selects_continuation_and_drops_preserved_prompt" \
