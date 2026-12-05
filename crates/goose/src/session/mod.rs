@@ -1,5 +1,6 @@
-// Modified by Jonathan Mohrbacher, 2026: export session_has_zero_extensions for tool-less sessions.
+// Modified by Jonathan Mohrbacher, 2026: export session_has_zero_extensions for tool-less sessions; conversation_trash (soft-delete trash, honk /undo).
 mod chat_history_search;
+pub mod conversation_trash;
 mod diagnostics;
 mod export_html;
 mod export_markdown;
