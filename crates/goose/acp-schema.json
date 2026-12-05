@@ -852,6 +852,603 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/session/settings/set"
     },
+    "RecipeDto": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string",
+          "default": "1.0.0"
+        },
+        "title": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extensions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/RecipeExtensionDto"
+          }
+        },
+        "settings": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeSettingsDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "activities": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeAuthorDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parameters": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/RecipeParameterDto"
+          }
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeResponseDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sub_recipes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/SubRecipeDto"
+          }
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeRetryConfigDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "title",
+        "description"
+      ]
+    },
+    "RecipeExtensionDto": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "builtin"
+            },
+            "name": {
+              "type": "string"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "display_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "timeout": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "bundled": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "available_tools": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "description": "Tool allowlist for this extension. Omit this field to allow all tools."
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "platform"
+            },
+            "name": {
+              "type": "string"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "display_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bundled": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "available_tools": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "description": "Tool allowlist for this extension. Omit this field to allow all tools."
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "stdio"
+            },
+            "name": {
+              "type": "string"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cmd": {
+              "type": "string"
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "envs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "env_keys": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "timeout": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bundled": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "available_tools": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "description": "Tool allowlist for this extension. Omit this field to allow all tools."
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "cmd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "streamable_http"
+            },
+            "name": {
+              "type": "string"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "uri": {
+              "type": "string"
+            },
+            "envs": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "env_keys": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "timeout": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "socket": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "client_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Pre-registered OAuth client ID for the server's authorization server."
+            },
+            "client_secret_key": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Name of the env/secret key holding the OAuth client secret."
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "OAuth scopes to request with `client_id`."
+            },
+            "bundled": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "available_tools": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "description": "Tool allowlist for this extension. Omit this field to allow all tools."
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "uri"
+          ]
+        }
+      ]
+    },
+    "RecipeSettingsDto": {
+      "type": "object",
+      "properties": {
+        "goose_provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "goose_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "temperature": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "max_turns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "RecipeAuthorDto": {
+      "type": "object",
+      "properties": {
+        "contact": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "RecipeParameterDto": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "input_type": {
+          "$ref": "#/$defs/RecipeParameterInputTypeDto"
+        },
+        "requirement": {
+          "$ref": "#/$defs/RecipeParameterRequirementDto"
+        },
+        "description": {
+          "type": "string"
+        },
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "key",
+        "input_type",
+        "requirement",
+        "description"
+      ]
+    },
+    "RecipeParameterInputTypeDto": {
+      "type": "string",
+      "enum": [
+        "string",
+        "number",
+        "boolean",
+        "date",
+        "file",
+        "select"
+      ]
+    },
+    "RecipeParameterRequirementDto": {
+      "type": "string",
+      "enum": [
+        "required",
+        "optional",
+        "user_prompt"
+      ]
+    },
+    "RecipeResponseDto": {
+      "type": "object",
+      "properties": {
+        "json_schema": {}
+      },
+      "required": [
+        "json_schema"
+      ]
+    },
+    "SubRecipeDto": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "values": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "sequential_when_repeated": {
+          "type": "boolean",
+          "default": false
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "path"
+      ]
+    },
+    "RecipeRetryConfigDto": {
+      "type": "object",
+      "properties": {
+        "max_retries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RecipeSuccessCheckDto"
+          },
+          "default": []
+        },
+        "on_failure": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "on_failure_timeout_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "max_retries"
+      ]
+    },
+    "RecipeSuccessCheckDto": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "shell"
+            },
+            "command": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "command"
+          ]
+        }
+      ]
+    },
+    "RollingMemoryDto": {
+      "type": "object",
+      "properties": {
+        "budgetTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tailTokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "budgetTokens",
+        "tailTokens"
+      ]
+    },
     "SteerSessionRequest_unstable": {
       "type": "object",
       "properties": {
@@ -3849,586 +4446,6 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/recipes/encode"
     },
-    "RecipeDto": {
-      "type": "object",
-      "properties": {
-        "version": {
-          "type": "string",
-          "default": "1.0.0"
-        },
-        "title": {
-          "type": "string"
-        },
-        "description": {
-          "type": "string"
-        },
-        "instructions": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "prompt": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "extensions": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/RecipeExtensionDto"
-          }
-        },
-        "settings": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RecipeSettingsDto"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "activities": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        },
-        "author": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RecipeAuthorDto"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "parameters": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/RecipeParameterDto"
-          }
-        },
-        "response": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RecipeResponseDto"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "sub_recipes": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/SubRecipeDto"
-          }
-        },
-        "retry": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RecipeRetryConfigDto"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "title",
-        "description"
-      ]
-    },
-    "RecipeExtensionDto": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "builtin"
-            },
-            "name": {
-              "type": "string"
-            },
-            "description": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "display_name": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "timeout": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "minimum": 0
-            },
-            "bundled": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "available_tools": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "type": "string"
-              },
-              "description": "Tool allowlist for this extension. Omit this field to allow all tools."
-            }
-          },
-          "required": [
-            "type",
-            "name"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "platform"
-            },
-            "name": {
-              "type": "string"
-            },
-            "description": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "display_name": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "bundled": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "available_tools": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "type": "string"
-              },
-              "description": "Tool allowlist for this extension. Omit this field to allow all tools."
-            }
-          },
-          "required": [
-            "type",
-            "name"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "stdio"
-            },
-            "name": {
-              "type": "string"
-            },
-            "description": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "cmd": {
-              "type": "string"
-            },
-            "args": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "envs": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "string"
-              }
-            },
-            "env_keys": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "timeout": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "minimum": 0
-            },
-            "cwd": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "bundled": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "available_tools": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "type": "string"
-              },
-              "description": "Tool allowlist for this extension. Omit this field to allow all tools."
-            }
-          },
-          "required": [
-            "type",
-            "name",
-            "cmd"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "streamable_http"
-            },
-            "name": {
-              "type": "string"
-            },
-            "description": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "uri": {
-              "type": "string"
-            },
-            "envs": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "string"
-              }
-            },
-            "env_keys": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "headers": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "string"
-              }
-            },
-            "timeout": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "minimum": 0
-            },
-            "socket": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "client_id": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "description": "Pre-registered OAuth client ID for the server's authorization server."
-            },
-            "client_secret_key": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "description": "Name of the env/secret key holding the OAuth client secret."
-            },
-            "scopes": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "description": "OAuth scopes to request with `client_id`."
-            },
-            "bundled": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "available_tools": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "type": "string"
-              },
-              "description": "Tool allowlist for this extension. Omit this field to allow all tools."
-            }
-          },
-          "required": [
-            "type",
-            "name",
-            "uri"
-          ]
-        }
-      ]
-    },
-    "RecipeSettingsDto": {
-      "type": "object",
-      "properties": {
-        "goose_provider": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "goose_model": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "temperature": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "format": "float"
-        },
-        "max_turns": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "minimum": 0
-        }
-      }
-    },
-    "RecipeAuthorDto": {
-      "type": "object",
-      "properties": {
-        "contact": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "metadata": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      }
-    },
-    "RecipeParameterDto": {
-      "type": "object",
-      "properties": {
-        "key": {
-          "type": "string"
-        },
-        "input_type": {
-          "$ref": "#/$defs/RecipeParameterInputTypeDto"
-        },
-        "requirement": {
-          "$ref": "#/$defs/RecipeParameterRequirementDto"
-        },
-        "description": {
-          "type": "string"
-        },
-        "default": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "options": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "required": [
-        "key",
-        "input_type",
-        "requirement",
-        "description"
-      ]
-    },
-    "RecipeParameterInputTypeDto": {
-      "type": "string",
-      "enum": [
-        "string",
-        "number",
-        "boolean",
-        "date",
-        "file",
-        "select"
-      ]
-    },
-    "RecipeParameterRequirementDto": {
-      "type": "string",
-      "enum": [
-        "required",
-        "optional",
-        "user_prompt"
-      ]
-    },
-    "RecipeResponseDto": {
-      "type": "object",
-      "properties": {
-        "json_schema": {}
-      },
-      "required": [
-        "json_schema"
-      ]
-    },
-    "SubRecipeDto": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "path": {
-          "type": "string"
-        },
-        "values": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
-        "sequential_when_repeated": {
-          "type": "boolean",
-          "default": false
-        },
-        "description": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "name",
-        "path"
-      ]
-    },
-    "RecipeRetryConfigDto": {
-      "type": "object",
-      "properties": {
-        "max_retries": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "checks": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RecipeSuccessCheckDto"
-          },
-          "default": []
-        },
-        "on_failure": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "timeout_seconds": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "minimum": 0
-        },
-        "on_failure_timeout_seconds": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "minimum": 0
-        }
-      },
-      "required": [
-        "max_retries"
-      ]
-    },
-    "RecipeSuccessCheckDto": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "shell"
-            },
-            "command": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "command"
-          ]
-        }
-      ]
-    },
     "EncodeRecipeResponse_unstable": {
       "type": "object",
       "properties": {
@@ -5156,6 +5173,243 @@
       ],
       "x-side": "agent",
       "x-method": "_goose/unstable/session/conversation/truncate_from_message"
+    },
+    "TrashTurnRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Run every check and report the slice without changing anything.",
+          "default": false
+        }
+      },
+      "required": [
+        "sessionId",
+        "messageId"
+      ],
+      "description": "Move one turn into the session's conversation trash: the user message\n`messageId` (which must start a turn) and everything after it up to, not\nincluding, the next turn start. Refused while the session has an active run.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/conversation/trash_turn"
+    },
+    "TrashTurnResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "batchId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Null on a dry run."
+        },
+        "rowCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "firstMessageId": {
+          "type": "string"
+        },
+        "lastMessageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kickoffText": {
+          "type": "string",
+          "description": "Full text of the turn's first message."
+        },
+        "steerCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "steerTexts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Text of every steer in the turn, in order."
+        },
+        "laterTurnCount": {
+          "type": "integer",
+          "description": "Turn starts after the trashed turn.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "rowCount",
+        "firstMessageId",
+        "kickoffText",
+        "steerCount",
+        "steerTexts",
+        "laterTurnCount"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/conversation/trash_turn"
+    },
+    "RestoreTrashRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "batchId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "batchId"
+      ],
+      "description": "Put a trash batch back under its original row ids. All or nothing: refused\n(batch left in the trash) while the session has an active run, when one of\nits message ids is already in the conversation as a different row\n(`conflict`), or when the conversation was compacted after the batch was\ntaken (`compaction`).",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/conversation/restore_trash"
+    },
+    "RestoreTrashResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "restored": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "description": "Rows already back at their own original id.",
+          "minimum": 0
+        },
+        "reordered": {
+          "type": "boolean",
+          "description": "Reserved; always false in conversationTrash v1 (a row that cannot take its\noriginal id is a `conflict`)."
+        }
+      },
+      "required": [
+        "restored",
+        "skipped",
+        "reordered"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/conversation/restore_trash"
+    },
+    "ListTrashRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "includeRestored": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "description": "List a session's trash batches, newest first.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/conversation/list_trash"
+    },
+    "ListTrashResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "batches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrashBatchDto"
+          }
+        }
+      },
+      "required": [
+        "batches"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/conversation/list_trash"
+    },
+    "TrashBatchDto": {
+      "type": "object",
+      "properties": {
+        "batchId": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string",
+          "description": "undo | truncate | truncate_from_message | replace | clear"
+        },
+        "firstMessageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "rowCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deletedAtMs": {
+          "type": "integer"
+        },
+        "restoredAtMs": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expiresAtMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "batchId",
+        "reason",
+        "label",
+        "rowCount",
+        "deletedAtMs",
+        "expiresAtMs"
+      ]
+    },
+    "GetTrashRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "batchId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "batchId"
+      ],
+      "description": "One trash batch with its messages (empty once restored).",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/conversation/get_trash"
+    },
+    "GetTrashResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "batch": {
+          "$ref": "#/$defs/TrashBatchDto"
+        },
+        "messages": {
+          "type": "array",
+          "items": {},
+          "description": "goose messages, as in a session export."
+        }
+      },
+      "required": [
+        "batch",
+        "messages"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/conversation/get_trash"
     },
     "UpdateSessionProjectRequest_unstable": {
       "type": "object",
@@ -8042,6 +8296,42 @@
                 {
                   "allOf": [
                     {
+                      "$ref": "#/$defs/TrashTurnRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/conversation/trash_turn",
+                  "title": "TrashTurnRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/RestoreTrashRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/conversation/restore_trash",
+                  "title": "RestoreTrashRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/ListTrashRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/conversation/list_trash",
+                  "title": "ListTrashRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/GetTrashRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/conversation/get_trash",
+                  "title": "GetTrashRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
                       "$ref": "#/$defs/UpdateSessionProjectRequest_unstable"
                     }
                   ],
@@ -8814,6 +9104,38 @@
                     {
                       "allOf": [
                         {
+                          "$ref": "#/$defs/TrashTurnResponse_unstable"
+                        }
+                      ],
+                      "title": "TrashTurnResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/RestoreTrashResponse_unstable"
+                        }
+                      ],
+                      "title": "RestoreTrashResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/ListTrashResponse_unstable"
+                        }
+                      ],
+                      "title": "ListTrashResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/GetTrashResponse_unstable"
+                        }
+                      ],
+                      "title": "GetTrashResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
                           "$ref": "#/$defs/CreateSourceResponse_unstable"
                         }
                       ],
@@ -9158,23 +9480,6 @@
         }
       ],
       "x-docs-ignore": true
-    },
-    "RollingMemoryDto": {
-      "type": "object",
-      "properties": {
-        "budgetTokens": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "tailTokens": {
-          "type": "integer",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "budgetTokens",
-        "tailTokens"
-      ]
     }
   },
   "anyOf": [

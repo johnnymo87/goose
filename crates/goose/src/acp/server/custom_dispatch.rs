@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: dispatch _goose/unstable/session/settings/set; dispatch truncate_from_message.
+// Modified by Jonathan Mohrbacher, 2026: dispatch _goose/unstable/session/settings/set; dispatch truncate_from_message; dispatch conversation trash requests.
 use super::*;
 use goose_acp_macros::custom_methods;
 
@@ -694,6 +694,38 @@ impl AcpConnection {
     ) -> Result<TruncateSessionConversationFromMessageResponse, agent_client_protocol::Error> {
         self.on_truncate_session_conversation_from_message(req)
             .await
+    }
+
+    #[custom_method(TrashTurnRequest)]
+    async fn dispatch_trash_turn(
+        &self,
+        req: TrashTurnRequest,
+    ) -> Result<TrashTurnResponse, agent_client_protocol::Error> {
+        self.on_trash_turn(req).await
+    }
+
+    #[custom_method(RestoreTrashRequest)]
+    async fn dispatch_restore_trash(
+        &self,
+        req: RestoreTrashRequest,
+    ) -> Result<RestoreTrashResponse, agent_client_protocol::Error> {
+        self.on_restore_trash(req).await
+    }
+
+    #[custom_method(ListTrashRequest)]
+    async fn dispatch_list_trash(
+        &self,
+        req: ListTrashRequest,
+    ) -> Result<ListTrashResponse, agent_client_protocol::Error> {
+        self.on_list_trash(req).await
+    }
+
+    #[custom_method(GetTrashRequest)]
+    async fn dispatch_get_trash(
+        &self,
+        req: GetTrashRequest,
+    ) -> Result<GetTrashResponse, agent_client_protocol::Error> {
+        self.on_get_trash(req).await
     }
 
     #[custom_method(UpdateSessionProjectRequest)]
