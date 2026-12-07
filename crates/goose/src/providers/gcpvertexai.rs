@@ -918,6 +918,8 @@ mod tests {
             client: Client::new(),
             auth,
             host: vertex.uri(),
+            host_overridden: false,
+            gemini_host: None,
             project_id: "test-project".into(),
             location: "global".into(),
             retry_config: RetryConfig::default(),
