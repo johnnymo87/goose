@@ -81,6 +81,17 @@ struct RecordedCall {
     messages: Vec<Message>,
     tools: Vec<Tool>,
     is_summary: bool,
+    is_in_band_summary: bool,
+    is_standalone_summary: bool,
+}
+
+const IN_BAND_COMPACTION_MARKER: &str = "write a structured summary of the conversation so far";
+
+fn is_in_band_compaction_call(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .any(|m| m.role == Role::User && m.as_concat_text().contains(IN_BAND_COMPACTION_MARKER))
 }
 
 type SummaryHook = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
@@ -88,6 +99,7 @@ type SummaryHook = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 struct ScriptedSelfCompactProvider {
     normal_responses: Arc<Mutex<Vec<Message>>>,
     summary_responses: Arc<Mutex<Vec<Result<Message, ProviderError>>>>,
+    standalone_responses: Arc<Mutex<Vec<Result<Message, ProviderError>>>>,
     recorded_calls: Arc<Mutex<Vec<RecordedCall>>>,
     on_summary: Arc<Mutex<Option<SummaryHook>>>,
     normal_usage: Arc<Mutex<Option<Usage>>>,
@@ -99,6 +111,7 @@ impl ScriptedSelfCompactProvider {
         Self {
             normal_responses: Arc::new(Mutex::new(normal_responses)),
             summary_responses: Arc::new(Mutex::new(Vec::new())),
+            standalone_responses: Arc::new(Mutex::new(Vec::new())),
             recorded_calls: Arc::new(Mutex::new(Vec::new())),
             on_summary: Arc::new(Mutex::new(None)),
             normal_usage: Arc::new(Mutex::new(None)),
@@ -107,13 +120,20 @@ impl ScriptedSelfCompactProvider {
     }
 
     fn with_summary_error(self, err: ProviderError) -> Self {
+        self.with_summary_responses(vec![Err(err)])
+    }
+
+    fn with_summary_responses(self, responses: Vec<Result<Message, ProviderError>>) -> Self {
         Self {
-            normal_responses: self.normal_responses,
-            summary_responses: Arc::new(Mutex::new(vec![Err(err)])),
-            recorded_calls: self.recorded_calls,
-            on_summary: self.on_summary,
-            normal_usage: self.normal_usage,
-            manages_own_context: self.manages_own_context,
+            summary_responses: Arc::new(Mutex::new(responses)),
+            ..self
+        }
+    }
+
+    fn with_standalone_responses(self, responses: Vec<Result<Message, ProviderError>>) -> Self {
+        Self {
+            standalone_responses: Arc::new(Mutex::new(responses)),
+            ..self
         }
     }
 
@@ -147,12 +167,16 @@ impl Provider for ScriptedSelfCompactProvider {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        let is_summary = tools.is_empty();
+        let is_standalone_summary = tools.is_empty();
+        let is_in_band_summary = !is_standalone_summary && is_in_band_compaction_call(messages);
+        let is_summary = is_standalone_summary || is_in_band_summary;
         self.recorded_calls.lock().await.push(RecordedCall {
             system_prompt: system_prompt.to_string(),
             messages: messages.to_vec(),
             tools: tools.to_vec(),
             is_summary,
+            is_in_band_summary,
+            is_standalone_summary,
         });
 
         if is_summary {
@@ -160,11 +184,25 @@ impl Provider for ScriptedSelfCompactProvider {
             if let Some(fut) = hook {
                 fut.await;
             }
-            let mut guard = self.summary_responses.lock().await;
-            let resp = if guard.is_empty() {
-                Ok(Message::assistant().with_text("<mock summary of conversation>"))
+            let resp = if is_standalone_summary {
+                let mut standalone = self.standalone_responses.lock().await;
+                if !standalone.is_empty() {
+                    standalone.remove(0)
+                } else {
+                    let mut guard = self.summary_responses.lock().await;
+                    if guard.is_empty() {
+                        Ok(Message::assistant().with_text("<mock summary of conversation>"))
+                    } else {
+                        guard.remove(0)
+                    }
+                }
             } else {
-                guard.remove(0)
+                let mut guard = self.summary_responses.lock().await;
+                if guard.is_empty() {
+                    Ok(Message::assistant().with_text("<mock summary of conversation>"))
+                } else {
+                    guard.remove(0)
+                }
             };
             match resp {
                 Ok(msg) => {
@@ -191,6 +229,18 @@ impl Provider for ScriptedSelfCompactProvider {
             ))
         }
     }
+}
+
+async fn open_test_db(temp_dir: &TempDir) -> Result<sqlx::Pool<sqlx::Sqlite>> {
+    let db_path = temp_dir
+        .path()
+        .join("data")
+        .join(goose::session::session_manager::SESSIONS_FOLDER)
+        .join(goose::session::session_manager::DB_NAME);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(db_path))
+        .await?;
+    Ok(pool)
 }
 
 struct TestContext {
@@ -284,8 +334,61 @@ async fn test_happy_path_self_compact() -> Result<()> {
     let calls = recorded_calls.lock().await.clone();
     assert_eq!(calls.len(), 3, "Expected 3 calls: turn 1, summary, turn 2");
     assert!(!calls[0].is_summary, "Call 0 should be normal turn");
-    assert!(calls[1].is_summary, "Call 1 should be summary call");
+    assert!(
+        calls[1].is_in_band_summary && !calls[1].is_standalone_summary,
+        "Call 1 should be in-band summary call on live prefix"
+    );
+    assert_eq!(
+        calls[1].system_prompt, calls[0].system_prompt,
+        "In-band summary must reuse exact system prompt"
+    );
+    assert_eq!(
+        calls[1].tools, calls[0].tools,
+        "In-band summary must reuse exact tool definitions"
+    );
+    assert!(
+        calls[1].messages.len() > calls[0].messages.len(),
+        "In-band summary must append to live conversation"
+    );
+    for (idx, prev) in calls[0].messages.iter().enumerate() {
+        assert_eq!(
+            calls[1].messages[idx].role, prev.role,
+            "Prefix role diverged at {idx}"
+        );
+        assert_eq!(
+            calls[1].messages[idx].content, prev.content,
+            "Prefix content diverged at {idx}"
+        );
+    }
     assert!(!calls[2].is_summary, "Call 2 should be normal turn");
+
+    // In-band compaction raw reply must not be emitted to user.
+    assert!(
+        !events.iter().any(|e| match e {
+            AgentEvent::Message(m) => m
+                .as_concat_text()
+                .contains("<mock summary of conversation>"),
+            _ => false,
+        }),
+        "Hidden in-band summary reply must not be emitted to the user"
+    );
+
+    // Usage ledger must record is_compaction = 1 for the in-band compaction call only.
+    let pool = open_test_db(&ctx._temp_dir).await?;
+    let compaction_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM usage_ledger WHERE session_id = ? AND is_compaction = 1",
+    )
+    .bind(&ctx.session.id)
+    .fetch_one(&pool)
+    .await?;
+    let normal_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM usage_ledger WHERE session_id = ? AND is_compaction = 0",
+    )
+    .bind(&ctx.session.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(compaction_rows, 1, "Expected 1 is_compaction=1 ledger row");
+    assert_eq!(normal_rows, 2, "Expected 2 is_compaction=0 ledger rows");
 
     for m in &calls[2].messages {
         let text = m.as_concat_text();
@@ -335,7 +438,7 @@ async fn test_happy_path_self_compact() -> Result<()> {
 
     let db_summary = db_msgs
         .iter()
-        .position(|m| m.as_concat_text().contains("mock summary"))
+        .position(|m| m.is_compaction_summary() && m.as_concat_text().contains("mock summary"))
         .expect("summary in db");
     let db_cont = db_msgs
         .iter()
@@ -408,10 +511,18 @@ async fn test_reload_order_and_metadata_self_compact() -> Result<()> {
 
     let summary_idx = messages
         .iter()
-        .position(|m| m.as_concat_text().contains("mock summary"))
+        .position(|m| m.is_compaction_summary() && m.as_concat_text().contains("mock summary"))
         .expect("summary message");
     assert!(messages[summary_idx].is_agent_visible());
     assert!(!messages[summary_idx].is_user_visible());
+    assert!(
+        messages[..summary_idx]
+            .iter()
+            .filter(|m| m.as_concat_text().contains(IN_BAND_COMPACTION_MARKER)
+                || m.as_concat_text().contains("mock summary"))
+            .all(|m| !m.is_agent_visible() && !m.is_user_visible()),
+        "Archived in-band compaction request and raw reply must be hidden from both audiences"
+    );
 
     let cont_idx = messages
         .iter()
@@ -1279,21 +1390,20 @@ async fn test_sibling_tool_call_compaction_waits_for_siblings() -> Result<()> {
     assert!(calls[1].is_summary);
     assert!(!calls[2].is_summary);
 
-    // Verify summary call system prompt included tool responses for BOTH call_sibling and call_self_compact
+    // Verify in-band summary call included tool responses for BOTH call_sibling and call_self_compact
     let summary_call = &calls[1];
-    let has_sibling_response = summary_call.system_prompt.contains("dummy_sibling_tool")
-        || summary_call.system_prompt.contains("call_sibling");
+    assert!(summary_call.is_in_band_summary);
+    let summary_tool_response_ids: Vec<&str> = summary_call
+        .messages
+        .iter()
+        .flat_map(Message::get_tool_response_ids)
+        .collect();
     assert!(
-        has_sibling_response,
+        summary_tool_response_ids.contains(&"call_sibling"),
         "Summary call must include answered sibling tool response"
     );
-
-    let has_self_compact_response = summary_call
-        .system_prompt
-        .contains("self_compact_and_resume")
-        || summary_call.system_prompt.contains("call_self_compact");
     assert!(
-        has_self_compact_response,
+        summary_tool_response_ids.contains(&"call_self_compact"),
         "Summary call must include answered self_compact tool response"
     );
 
@@ -1313,8 +1423,9 @@ async fn test_sibling_tool_call_compaction_waits_for_siblings() -> Result<()> {
     let summary_idx = db_msgs
         .iter()
         .position(|m| {
-            m.as_concat_text()
-                .contains("<mock summary of conversation>")
+            m.is_compaction_summary()
+                && m.as_concat_text()
+                    .contains("<mock summary of conversation>")
         })
         .expect("summary message must be persisted in db");
 
@@ -1470,6 +1581,748 @@ async fn test_recheck_availability_when_about_to_compact_self_compact() -> Resul
         }
         _ => panic!("Expected Applied result"),
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_in_band_self_compact_preserves_anthropic_and_google_cache_prefix() -> Result<()> {
+    let ctx = TestContext::new().await?;
+
+    let tool_call = CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+        .with_arguments(rmcp::object!({ "prompt": "Resume after warm compact" }));
+    let turn1_msg = Message::assistant()
+        .with_thinking("let me summarize what we changed", "sig_turn1")
+        .with_tool_request("call_1", Ok(tool_call));
+    let turn2_msg = Message::assistant().with_text("done");
+
+    let provider = Arc::new(ScriptedSelfCompactProvider::new(vec![turn1_msg, turn2_msg]));
+    let recorded_calls = provider.recorded_calls.clone();
+
+    ctx.services
+        .update_provider(
+            provider,
+            ModelConfig::new("claude-sonnet-4-5"),
+            &ctx.session.id,
+        )
+        .await?;
+
+    let stream = ctx
+        .services
+        .reply(
+            Message::user().with_text("investigate the compaction cost"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].is_in_band_summary);
+
+    // Build wire-format Anthropic requests for Call 0 and Call 1 and assert tools, system, and
+    // every pre-compaction message match verbatim (modulo cache_control markers).
+    let mc = ModelConfig::new("claude-sonnet-4-5");
+    let req0 = oi_kit_providers::formats::anthropic::create_request(
+        "anthropic",
+        &mc,
+        &calls[0].system_prompt,
+        &calls[0].messages,
+        &calls[0].tools,
+        oi_kit_providers::formats::anthropic::AnthropicFormatOptions::default(),
+    )?;
+    let req1 = oi_kit_providers::formats::anthropic::create_request(
+        "anthropic",
+        &mc,
+        &calls[1].system_prompt,
+        &calls[1].messages,
+        &calls[1].tools,
+        oi_kit_providers::formats::anthropic::AnthropicFormatOptions::default(),
+    )?;
+
+    fn strip_cc(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(m) => serde_json::Value::Object(
+                m.iter()
+                    .filter(|(k, _)| k.as_str() != "cache_control")
+                    .map(|(k, val)| (k.clone(), strip_cc(val)))
+                    .collect(),
+            ),
+            serde_json::Value::Array(a) => {
+                serde_json::Value::Array(a.iter().map(strip_cc).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    let c0 = strip_cc(&req0);
+    let c1 = strip_cc(&req1);
+    assert_eq!(
+        c0["tools"], c1["tools"],
+        "Anthropic tools must stay identical"
+    );
+    assert_eq!(
+        c0["system"], c1["system"],
+        "Anthropic system must stay identical"
+    );
+    let m0 = c0["messages"].as_array().unwrap();
+    let m1 = c1["messages"].as_array().unwrap();
+    assert!(m1.len() > m0.len());
+    for i in 0..m0.len() {
+        assert_eq!(
+            m0[i], m1[i],
+            "Anthropic message prefix diverged at index {i}"
+        );
+    }
+
+    // Build wire-format Google (Gemini) requests for Call 0 and Call 1.
+    let gmc = ModelConfig::new("gemini-2.5-pro");
+    let greq0 = oi_kit_providers::formats::google::create_request(
+        &gmc,
+        &calls[0].system_prompt,
+        &calls[0].messages,
+        &calls[0].tools,
+    )?;
+    let greq1 = oi_kit_providers::formats::google::create_request(
+        &gmc,
+        &calls[1].system_prompt,
+        &calls[1].messages,
+        &calls[1].tools,
+    )?;
+    assert_eq!(greq0["systemInstruction"], greq1["systemInstruction"]);
+    assert_eq!(greq0["tools"], greq1["tools"]);
+    let gc0 = greq0["contents"].as_array().unwrap();
+    let gc1 = greq1["contents"].as_array().unwrap();
+    assert!(gc1.len() > gc0.len());
+    for i in 0..gc0.len() {
+        assert_eq!(
+            gc0[i], gc1[i],
+            "Google contents prefix diverged at index {i}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_in_band_self_compact_renders_structured_json_summary() -> Result<()> {
+    let ctx = TestContext::new().await?;
+
+    let tool_call = CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+        .with_arguments(rmcp::object!({ "prompt": "Continue work" }));
+    let turn1_msg = Message::assistant().with_tool_request("call_1", Ok(tool_call));
+    let turn2_msg = Message::assistant().with_text("continued");
+    let json_summary = "```json\n{\n  \"user_intent\": [\"Fix compaction caching\"],\n  \"current_work\": \"Writing tests\"\n}\n```";
+
+    let provider = Arc::new(
+        ScriptedSelfCompactProvider::new(vec![turn1_msg, turn2_msg])
+            .with_summary_responses(vec![Ok(Message::assistant().with_text(json_summary))]),
+    );
+    let recorded_calls = provider.recorded_calls.clone();
+
+    ctx.services
+        .update_provider(provider, ModelConfig::new("mock-model"), &ctx.session.id)
+        .await?;
+
+    let stream = ctx
+        .services
+        .reply(
+            Message::user().with_text("fix cache"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].is_in_band_summary);
+    let resumed_text: String = calls[2]
+        .messages
+        .iter()
+        .map(Message::as_concat_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        resumed_text.contains("# Conversation Summary"),
+        "Structured JSON must render into Conversation Summary"
+    );
+    assert!(resumed_text.contains("Fix compaction caching"));
+    assert!(resumed_text.contains("Writing tests"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_in_band_overflow_falls_back_to_standalone_self_compact() -> Result<()> {
+    let ctx = TestContext::new().await?;
+
+    let tool_call = CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+        .with_arguments(rmcp::object!({ "prompt": "Resume after overflow fallback" }));
+    let turn1_msg = Message::assistant().with_tool_request("call_1", Ok(tool_call));
+    let turn2_msg = Message::assistant().with_text("resumed ok");
+
+    let provider = Arc::new(
+        ScriptedSelfCompactProvider::new(vec![turn1_msg, turn2_msg])
+            .with_summary_responses(vec![Err(ProviderError::ContextLengthExceeded(
+                "too many tokens".to_string(),
+            ))])
+            .with_standalone_responses(vec![Ok(
+                Message::assistant().with_text("standalone fallback summary")
+            )]),
+    );
+    let recorded_calls = provider.recorded_calls.clone();
+
+    ctx.services
+        .update_provider(provider, ModelConfig::new("mock-model"), &ctx.session.id)
+        .await?;
+
+    let stream = ctx
+        .services
+        .reply(
+            Message::user().with_text("start work"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(
+        calls.len(),
+        4,
+        "Expected 4 calls: turn 1, overflowing in-band, standalone fallback, resumed turn 2"
+    );
+    assert!(!calls[0].is_summary);
+    assert!(calls[1].is_in_band_summary);
+    assert!(calls[2].is_standalone_summary);
+    assert!(!calls[3].is_summary);
+
+    // Standalone fallback must NOT include the hidden in-band compaction request in its input.
+    assert!(
+        !calls[2].system_prompt.contains(IN_BAND_COMPACTION_MARKER),
+        "Standalone fallback must summarize only messages before the hidden in-band request"
+    );
+    // Resumed turn must receive the self-compact resume prompt (not CompactionOperation's auto path).
+    assert!(calls[3]
+        .messages
+        .iter()
+        .any(|m| m.as_concat_text().contains("standalone fallback summary")));
+    assert!(calls[3]
+        .messages
+        .iter()
+        .any(|m| m.as_concat_text().contains(SELF_COMPACT_CONTINUATION_TEXT)));
+    assert!(calls[3].messages.iter().any(|m| m.role == Role::User
+        && m.as_concat_text()
+            .contains("Resume after overflow fallback")));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_in_band_empty_reply_falls_back_to_standalone_self_compact() -> Result<()> {
+    let ctx = TestContext::new().await?;
+
+    let tool_call = CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+        .with_arguments(rmcp::object!({ "prompt": "Resume after empty" }));
+    let turn1_msg = Message::assistant().with_tool_request("call_1", Ok(tool_call));
+    let turn2_msg = Message::assistant().with_text("done");
+
+    let provider = Arc::new(
+        ScriptedSelfCompactProvider::new(vec![turn1_msg, turn2_msg])
+            .with_summary_responses(vec![Ok(Message::assistant().with_text("   "))])
+            .with_standalone_responses(vec![Ok(
+                Message::assistant().with_text("standalone after empty")
+            )]),
+    );
+    let recorded_calls = provider.recorded_calls.clone();
+
+    ctx.services
+        .update_provider(provider, ModelConfig::new("mock-model"), &ctx.session.id)
+        .await?;
+
+    let stream = ctx
+        .services
+        .reply(
+            Message::user().with_text("start work"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(calls.len(), 4);
+    assert!(calls[1].is_in_band_summary);
+    assert!(calls[2].is_standalone_summary);
+    assert!(calls[3]
+        .messages
+        .iter()
+        .any(|m| m.as_concat_text().contains("standalone after empty")));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_in_band_tool_call_reply_not_executed_and_falls_back_to_standalone() -> Result<()> {
+    let ctx = TestContext::new().await?;
+
+    let tool_call = CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+        .with_arguments(rmcp::object!({ "prompt": "Resume after rogue tool" }));
+    let turn1_msg = Message::assistant().with_tool_request("call_1", Ok(tool_call));
+    let rogue_tool_reply = Message::assistant().with_tool_request(
+        "rogue_call",
+        Ok(CallToolRequestParams::new("some_unwanted_tool")),
+    );
+    let turn2_msg = Message::assistant().with_text("done");
+
+    let provider = Arc::new(
+        ScriptedSelfCompactProvider::new(vec![turn1_msg, turn2_msg])
+            .with_summary_responses(vec![Ok(rogue_tool_reply)])
+            .with_standalone_responses(vec![Ok(
+                Message::assistant().with_text("standalone after rogue tool")
+            )]),
+    );
+    let recorded_calls = provider.recorded_calls.clone();
+
+    ctx.services
+        .update_provider(provider, ModelConfig::new("mock-model"), &ctx.session.id)
+        .await?;
+
+    let stream = ctx
+        .services
+        .reply(
+            Message::user().with_text("start work"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(calls.len(), 4);
+    assert!(calls[1].is_in_band_summary);
+    assert!(calls[2].is_standalone_summary);
+    assert!(calls[3]
+        .messages
+        .iter()
+        .any(|m| m.as_concat_text().contains("standalone after rogue tool")));
+
+    let reloaded = ctx
+        .services
+        .session_manager
+        .get_session(&ctx.session.id, true)
+        .await?;
+    let conv = reloaded.conversation.unwrap();
+    assert!(
+        !conv
+            .messages()
+            .iter()
+            .any(|m| m.get_tool_response_ids().contains(&"rogue_call")),
+        "Rogue tool call in compaction reply must never be executed"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_in_band_output_limit_falls_back_to_standalone_self_compact() -> Result<()> {
+    let ctx = TestContext::new().await?;
+
+    let tool_call = CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+        .with_arguments(rmcp::object!({ "prompt": "Resume after truncation" }));
+    let turn1_msg = Message::assistant().with_tool_request("call_1", Ok(tool_call));
+    let mut truncated_reply = Message::assistant().with_text("{\"user_intent\": [\"trunc");
+    truncated_reply.metadata.output_token_limit_reached = true;
+    let turn2_msg = Message::assistant().with_text("done");
+
+    let provider = Arc::new(
+        ScriptedSelfCompactProvider::new(vec![turn1_msg, turn2_msg])
+            .with_summary_responses(vec![Ok(truncated_reply)])
+            .with_standalone_responses(vec![Ok(
+                Message::assistant().with_text("standalone after output limit")
+            )]),
+    );
+    let recorded_calls = provider.recorded_calls.clone();
+
+    ctx.services
+        .update_provider(provider, ModelConfig::new("mock-model"), &ctx.session.id)
+        .await?;
+
+    let stream = ctx
+        .services
+        .reply(
+            Message::user().with_text("start work"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(calls.len(), 4);
+    assert!(calls[1].is_in_band_summary);
+    assert!(calls[2].is_standalone_summary);
+    assert!(calls[3]
+        .messages
+        .iter()
+        .any(|m| m.as_concat_text().contains("standalone after output limit")));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_standalone_compaction_env_uses_standalone_path_self_compact() -> Result<()> {
+    let ctx = TestContext::new().await?;
+    let _guard = EnvVarGuard::set("GOOSE_STANDALONE_COMPACTION", "true");
+
+    let tool_call = CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+        .with_arguments(rmcp::object!({ "prompt": "Resume standalone" }));
+    let turn1_msg = Message::assistant().with_tool_request("call_1", Ok(tool_call));
+    let turn2_msg = Message::assistant().with_text("done");
+
+    let provider = Arc::new(ScriptedSelfCompactProvider::new(vec![turn1_msg, turn2_msg]));
+    let recorded_calls = provider.recorded_calls.clone();
+
+    ctx.services
+        .update_provider(provider, ModelConfig::new("mock-model"), &ctx.session.id)
+        .await?;
+
+    let stream = ctx
+        .services
+        .reply(
+            Message::user().with_text("start work"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls[1].is_standalone_summary && !calls[1].is_in_band_summary,
+        "GOOSE_STANDALONE_COMPACTION=true must use standalone path"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_stale_self_compact_request_cleaned_up_on_next_turn() -> Result<()> {
+    let ctx = TestContext::new().await?;
+
+    // Simulate a crashed earlier turn that left an agent-visible self_compact request behind.
+    let old_kickoff = Message::user().with_text("crashed turn").with_id("old_k");
+    let mut stale_req = Message::user()
+        .with_text(IN_BAND_COMPACTION_MARKER)
+        .with_id("stale_req")
+        .agent_only();
+    stale_req.metadata.hide_response = true;
+    stale_req.metadata.set_operation_note(
+        "self_compact",
+        "request",
+        serde_json::json!("stale prompt"),
+    );
+    ctx.services
+        .session_manager
+        .add_message(&ctx.session.id, &old_kickoff)
+        .await?;
+    ctx.services
+        .session_manager
+        .add_message(&ctx.session.id, &stale_req)
+        .await?;
+
+    let provider = Arc::new(ScriptedSelfCompactProvider::new(vec![
+        Message::assistant().with_text("fresh answer")
+    ]));
+    let recorded_calls = provider.recorded_calls.clone();
+
+    ctx.services
+        .update_provider(provider, ModelConfig::new("mock-model"), &ctx.session.id)
+        .await?;
+
+    let stream = ctx
+        .services
+        .reply(
+            Message::user().with_text("new turn after crash"),
+            ctx.session_config(Some(3)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].is_summary);
+    assert!(
+        !calls[0]
+            .messages
+            .iter()
+            .any(|m| m.as_concat_text().contains(IN_BAND_COMPACTION_MARKER)),
+        "Stale self_compact request must be hidden before the next turn's inference"
+    );
+
+    let reloaded = ctx
+        .services
+        .session_manager
+        .get_session(&ctx.session.id, true)
+        .await?;
+    let conv = reloaded.conversation.unwrap();
+    let stored_stale = conv
+        .messages()
+        .iter()
+        .find(|m| m.id.as_deref() == Some("stale_req"))
+        .expect("stale_req row");
+    assert!(!stored_stale.is_agent_visible() && !stored_stale.is_user_visible());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_in_band_self_compact_suppresses_proactive_compaction() -> Result<()> {
+    let ctx = TestContext::new().await?;
+    let _thresh = EnvVarGuard::set("GOOSE_AUTO_COMPACT_THRESHOLD", "0.5");
+
+    // Set total_tokens above 50% of the model's context limit so proactive compaction would
+    // normally fire if skip_proactive_compaction did not guard awaits_self_compact_reply.
+    let tool_call = CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+        .with_arguments(rmcp::object!({ "prompt": "Resume cleanly" }));
+    let turn1_msg = Message::assistant().with_tool_request("call_1", Ok(tool_call));
+    let turn2_msg = Message::assistant().with_text("done");
+
+    let provider = Arc::new(ScriptedSelfCompactProvider::new(vec![turn1_msg, turn2_msg]));
+    // Report huge usage on turn 1 so session.usage.total_tokens exceeds the threshold right
+    // before the in-band self-compact inference runs.
+    *provider.normal_usage.lock().await = Some(Usage::new(Some(90_000), Some(1_000), Some(91_000)));
+    let recorded_calls = provider.recorded_calls.clone();
+
+    let model_config = ModelConfig::new("mock-model").with_context_limit(Some(100_000));
+    ctx.services
+        .update_provider(provider, model_config, &ctx.session.id)
+        .await?;
+
+    let stream = ctx
+        .services
+        .reply(
+            Message::user().with_text("work before compact"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(
+        calls.len(),
+        3,
+        "Proactive compaction must not double-compact an active in-band self-compact"
+    );
+    assert!(calls[1].is_in_band_summary);
+    assert!(calls[2]
+        .messages
+        .iter()
+        .any(|m| m.as_concat_text().contains(SELF_COMPACT_CONTINUATION_TEXT)));
+    assert!(calls[2]
+        .messages
+        .iter()
+        .any(|m| m.role == Role::User && m.as_concat_text().contains("Resume cleanly")));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_self_compact_does_not_hijack_manual_compact_tool_call() -> Result<()> {
+    let ctx = TestContext::new().await?;
+
+    // Seed an earlier turn so /compact has history to compact.
+    let rogue_self_compact = Message::assistant().with_tool_request(
+        "rogue_sc",
+        Ok(CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+            .with_arguments(rmcp::object!({ "prompt": "Should never be delivered" }))),
+    );
+    let provider = Arc::new(
+        ScriptedSelfCompactProvider::new(vec![Message::assistant().with_text("initial reply")])
+            .with_summary_responses(vec![Ok(rogue_self_compact)])
+            .with_standalone_responses(vec![Ok(
+                Message::assistant().with_text("manual standalone summary")
+            )]),
+    );
+    let recorded_calls = provider.recorded_calls.clone();
+
+    ctx.services
+        .update_provider(provider, ModelConfig::new("mock-model"), &ctx.session.id)
+        .await?;
+
+    let stream1 = ctx
+        .services
+        .reply(
+            Message::user().with_text("hello"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream1);
+    while let Some(res) = stream1.next().await {
+        res?;
+    }
+
+    let stream2 = ctx
+        .services
+        .reply(
+            Message::user().with_text("/compact"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream2);
+    while let Some(res) = stream2.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(
+        calls.len(),
+        3,
+        "turn 1, /compact in-band, /compact standalone fallback"
+    );
+    assert!(calls[1].is_in_band_summary);
+    assert!(calls[2].is_standalone_summary);
+
+    let reloaded = ctx
+        .services
+        .session_manager
+        .get_session(&ctx.session.id, true)
+        .await?;
+    let conv = reloaded.conversation.unwrap();
+    assert!(
+        !conv
+            .messages()
+            .iter()
+            .any(|m| m.as_concat_text().contains("Should never be delivered")),
+        "SelfCompactOperation must not execute a self_compact tool call emitted during /compact"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_self_compact_ignores_archived_rogue_tool_call_after_proactive_compaction(
+) -> Result<()> {
+    let ctx = TestContext::new().await?;
+    let _thresh = EnvVarGuard::set("GOOSE_AUTO_COMPACT_THRESHOLD", "0.5");
+
+    // Seed an earlier turn that pushes total_tokens above the proactive compaction threshold.
+    let rogue_self_compact = Message::assistant().with_tool_request(
+        "rogue_auto_sc",
+        Ok(CallToolRequestParams::new(SELF_COMPACT_TOOL_NAME)
+            .with_arguments(rmcp::object!({ "prompt": "Archived rogue prompt" }))),
+    );
+    let provider = Arc::new(
+        ScriptedSelfCompactProvider::new(vec![
+            Message::assistant().with_text("initial reply"),
+            Message::assistant().with_text("continued cleanly after proactive compaction"),
+        ])
+        .with_summary_responses(vec![Ok(rogue_self_compact)])
+        .with_standalone_responses(vec![Ok(
+            Message::assistant().with_text("proactive standalone summary")
+        )]),
+    );
+    *provider.normal_usage.lock().await = Some(Usage::new(Some(90_000), Some(1_000), Some(91_000)));
+    let recorded_calls = provider.recorded_calls.clone();
+
+    let model_config = ModelConfig::new("mock-model").with_context_limit(Some(100_000));
+    ctx.services
+        .update_provider(provider, model_config, &ctx.session.id)
+        .await?;
+
+    let stream1 = ctx
+        .services
+        .reply(
+            Message::user().with_text("turn 1"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream1);
+    while let Some(res) = stream1.next().await {
+        res?;
+    }
+
+    // Turn 2 triggers proactive in-band compaction -> provider returns rogue self_compact call ->
+    // upstream CompactionOperation falls back to standalone, archives the rogue call as
+    // agent-invisible, and continues to inference. SelfCompactOperation must ignore the archived call.
+    let stream2 = ctx
+        .services
+        .reply(
+            Message::user().with_text("turn 2"),
+            ctx.session_config(Some(5)),
+            None,
+        )
+        .await?;
+    tokio::pin!(stream2);
+    while let Some(res) = stream2.next().await {
+        res?;
+    }
+
+    let calls = recorded_calls.lock().await.clone();
+    assert_eq!(
+        calls.len(),
+        4,
+        "Expected turn 1, proactive in-band, proactive standalone fallback, turn 2 continuation"
+    );
+    assert!(calls[1].is_in_band_summary);
+    assert!(calls[2].is_standalone_summary);
+    assert!(!calls[3].is_summary);
+
+    let reloaded = ctx
+        .services
+        .session_manager
+        .get_session(&ctx.session.id, true)
+        .await?;
+    let conv = reloaded.conversation.unwrap();
+    assert!(
+        !conv
+            .messages()
+            .iter()
+            .any(|m| m.get_tool_response_ids().contains(&"rogue_auto_sc")),
+        "SelfCompactOperation must not answer an archived agent-invisible tool call"
+    );
+    assert!(
+        !conv
+            .messages()
+            .iter()
+            .any(|m| m.as_concat_text().contains("Archived rogue prompt")),
+        "Archived rogue prompt must never be delivered"
+    );
 
     Ok(())
 }
