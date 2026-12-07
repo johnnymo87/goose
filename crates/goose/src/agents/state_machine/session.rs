@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: skip proactive compaction when rolling memory is active.
+// Modified by Jonathan Mohrbacher, 2026: skip proactive compaction when rolling memory is active or awaiting in-band self-compaction.
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Result;
@@ -49,6 +49,10 @@ impl MachineSession for Session {
     }
     fn skip_proactive_compaction(&self) -> bool {
         crate::context_mgmt::rolling::is_on(self)
+            || self
+                .conversation
+                .as_ref()
+                .is_some_and(super::ops_self_compact::awaits_self_compact_reply)
     }
 }
 

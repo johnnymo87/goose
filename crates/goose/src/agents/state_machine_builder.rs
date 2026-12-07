@@ -161,6 +161,12 @@ pub(crate) fn build_state_machine(
         } else {
             CompactionMode::InBand
         };
+        let templates = compaction_templates()?;
+        operations.push(Arc::new(
+            SelfCompactOperation::new(provider.clone(), model_config.clone(), max_turns)
+                .with_templates(templates.clone())
+                .with_mode(mode),
+        ));
         operations.push(Arc::new(
             CompactionOperation::new(
                 Arc::new(GooseCompactionModel::new(
@@ -171,7 +177,7 @@ pub(crate) fn build_state_machine(
                 context_limit,
                 compaction_threshold,
             )
-            .with_templates(compaction_templates()?)
+            .with_templates(templates)
             .with_mode(mode)
             .with_compact_command(),
         ));
@@ -236,18 +242,6 @@ pub(crate) fn build_state_machine(
         Arc::new(StatusOperation::new(provider.clone(), model_config.clone())),
     ]);
     if !manages_own_context {
-        let before_tool_approval = operations
-            .iter()
-            .position(|operation| operation.name() == "tool_approval")
-            .unwrap_or(0);
-        operations.insert(
-            before_tool_approval,
-            Arc::new(SelfCompactOperation::new(
-                provider.clone(),
-                model_config.clone(),
-                max_turns,
-            )),
-        );
         let before_max_turns = operations
             .iter()
             .position(|operation| operation.name() == "max_turns")

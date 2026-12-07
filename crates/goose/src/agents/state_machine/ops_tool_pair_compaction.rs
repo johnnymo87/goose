@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: skip tool pair summarization when rolling memory is on for the session.
+// Modified by Jonathan Mohrbacher, 2026: skip tool pair summarization when rolling memory is on or awaiting in-band self-compaction.
 //! Replaces one batch of old tool request and response pairs with compact summaries.
 
 use std::sync::Arc;
@@ -69,7 +69,10 @@ impl Operation<Session, GooseEffect> for ToolPairCompactionOperation {
         conversation: &Conversation,
         _emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
-        if !self.enabled || crate::context_mgmt::rolling::is_on(session) {
+        if !self.enabled
+            || crate::context_mgmt::rolling::is_on(session)
+            || super::ops_self_compact::awaits_self_compact_reply(conversation)
+        {
             return not_applicable();
         }
 

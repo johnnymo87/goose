@@ -165,6 +165,7 @@ jobs:
             "agents::state_machine::ops_self_compact::tests::test_self_compact_turn_limit_operation" \
             "agents::state_machine::ops_self_compact::tests::test_finalize_cancellation_guards" \
             "agents::state_machine::ops_self_compact::tests::test_finalize_cancellation_skips_prompt_with_persisted_outcome" \
+            "agents::state_machine::ops_self_compact::tests::test_awaits_self_compact_reply_tracks_latest_agent_visible_message" \
             "session::extension_data::tests::test_session_has_zero_extensions" \
             "agents::state_machine::ops_skills::tests::skill_operation_offers_no_tools_or_prompts_when_zero_extensions" \
             "prompt_template::tests::compaction_rolling_template_is_registered" \
@@ -261,7 +262,18 @@ jobs:
             "test_rebuilt_machine_mid_turn_at_most_once_per_turn" \
             "test_recheck_availability_when_about_to_compact_self_compact" \
             "test_tools_not_advertised_when_session_has_zero_extensions" \
-            "test_list_tools_self_compact_and_recipe_rules"
+            "test_list_tools_self_compact_and_recipe_rules" \
+            "test_in_band_self_compact_preserves_anthropic_and_google_cache_prefix" \
+            "test_in_band_self_compact_renders_structured_json_summary" \
+            "test_in_band_overflow_falls_back_to_standalone_self_compact" \
+            "test_in_band_empty_reply_falls_back_to_standalone_self_compact" \
+            "test_in_band_tool_call_reply_not_executed_and_falls_back_to_standalone" \
+            "test_in_band_output_limit_falls_back_to_standalone_self_compact" \
+            "test_standalone_compaction_env_uses_standalone_path_self_compact" \
+            "test_stale_self_compact_request_cleaned_up_on_next_turn" \
+            "test_in_band_self_compact_suppresses_proactive_compaction" \
+            "test_self_compact_does_not_hijack_manual_compact_tool_call" \
+            "test_self_compact_ignores_archived_rogue_tool_call_after_proactive_compaction"
 
           run_exact_tests --release -p goose --features "$F" --test acp_server_test -- \
             "test_prompt_reports_context_error_when_compaction_limit_is_exhausted" \

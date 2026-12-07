@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: mark in-band self-compaction inference calls as is_compaction.
 use anyhow::Result;
 use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage as TokenUsage};
 
@@ -25,10 +26,10 @@ pub(super) fn is_compaction(session: &Session, effects: &[GooseEffect]) -> bool 
     effects
         .iter()
         .any(|effect| matches!(effect, GooseEffect::CompactConversation(_)))
-        || session
-            .conversation
-            .as_ref()
-            .is_some_and(oi_kit_agent::compaction::awaits_compaction_reply)
+        || session.conversation.as_ref().is_some_and(|conversation| {
+            oi_kit_agent::compaction::awaits_compaction_reply(conversation)
+                || super::ops_self_compact::awaits_self_compact_reply(conversation)
+        })
 }
 
 pub(super) fn enrich(session: &Session, effects: &mut [GooseEffect], compaction: bool) {
