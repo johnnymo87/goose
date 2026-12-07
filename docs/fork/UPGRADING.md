@@ -198,7 +198,7 @@ As of patched-1.54.0.18:
 | 8 | `session/settings/set` (cacheTtl, recipe) | stall-watch via honk | `acp_server_test test_session_settings`; `goose-sdk-types settings_request` |
 | 9 | `_meta.goose.maxTurns` | stall-watch, maven-renovate lane | `goose --lib max_turns_from_meta`; `acp_server_test test_prompt_max_turns_bounds_run` |
 | 10 | fast `session/list` | honk pickers, pigeon | (no dedicated filter; probe `migration`) |
-| 11 | `self_compact_and_resume` | every interactive goose session | `goose --lib self_compact compact_kind`; `--test self_compact`; `acp_server_test test_prompt_self_compact test_recipe_session_after_reload_never_lists_self_compact_and_resume` |
+| 11 | `self_compact_and_resume` (in-band on cached prefix by default, standalone fallback on overflow/empty/tool-call/output-limit; `GOOSE_STANDALONE_COMPACTION=true` escape hatch) | every interactive goose session | `goose --lib ops_self_compact compact_kind`; `--test self_compact` (30 tests incl. Anthropic/Google prefix invariance & fallbacks) |
 | 12 | rolling memory | stall-watch coordinators | `goose --lib rolling`; `--test rolling_memory`; `goose-sdk-types rolling_memory_dto` |
 | 13 | `GOOSE_GLOBAL_SKILLS=false` | maven-renovate lane | `goose --lib global_skill` |
 | 14 | MCP startup timeout, parallel load | honk per-session `/mcp` | `goose --lib mcp_client_startup_timeout` |
