@@ -84,14 +84,19 @@ upgrade. Say so to the coordinator and stop.
      "no entry approved". Step 2 clears it. Any other FAIL is your work item, not
      a flake to retry past, with one exception: `honk-suite` already reruns a
      failed test target once.
-2. **The deps-lane fixture.** eng-agent-platform's maven-renovate rendered-surface
-   fixture (`lanes/fixtures-rendered-surface.json`) holds one entry per goose
-   version. The lane refuses a goose that has no entry.
+2. **The deps-lane fixture.** eng-agent-platform's rendered-surface fixtures
+   (`lanes/fixtures-rendered-surface*.json`, one per recipe) hold one entry per
+   goose version. The lane refuses a goose that has no entry.
    - Bless the new entry in an eng-agent-platform **worktree**:
      `lanes/test_rendered_surface.sh --bless`, with the candidate first on PATH.
-   - Open a PR whose body says what the new version changed in the prompt. That
-     PR is a review of what the lane's agent sees, so it needs a human's eyes, not
-     just a green check. Tell Jonathan it is waiting.
+   - Open a PR whose body reports the diff between the new version's entry and
+     the previous version's entry across all three fixture files.
+   - **Auto-merge rule:** the bless PR may auto-merge once CI passes when, in
+     all three recipes, the new version's entry is identical to the previous
+     version's except for `goose_version` (zero diff in the system-prompt
+     regions, the tool table, and the skills index). Hold it for Jonathan's
+     review only when the prompt, tools, or skills index actually change — and
+     in that case tell him it is waiting.
 3. **Re-run the full probe after the fixture PR merges.** Point it at a fresh
    worktree at origin/main:
    ```bash
