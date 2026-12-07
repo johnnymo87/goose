@@ -1,29 +1,35 @@
-// Added by Jonathan Mohrbacher, 2026: self-compaction operation on the state machine.
+// Added by Jonathan Mohrbacher, 2026: self-compaction operation on the state machine (in-band warm prefix with standalone fallback).
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use oi_kit_agent::compaction::CompactionMode;
+use oi_kit_agent::inference::record_chat_usage;
+use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
+use oi_kit_context_management::{summary_message, Templates};
+use oi_kit_providers::model::ModelConfig;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Role, Tool, ToolAnnotations};
 use tracing_futures::Instrument;
 
 use crate::agents::state_machine::ops_llm::chat_span;
 use crate::agents::state_machine::{
-    applied, assistant_turn_count, ends_turn, messages_since_kickoff, not_applicable, yielded,
-    yielded_with, Emitter, GooseEffect, Operation, OperationResult,
+    applied, assistant_turn_count, ends_turn, messages_since_kickoff, not_applicable,
+    trailing_error, yielded, yielded_with, ConversationEffect, Emitter, GooseEffect, Operation,
+    OperationResult,
 };
 use crate::config::Config;
-use crate::context_mgmt::{compact_messages_with_kind, CompactionKind};
-use crate::conversation::message::{
-    Message, MessageContent, MessageErrorKind, SystemNotificationType, ToolRequest,
+use crate::context_mgmt::{
+    compact_messages_with_kind, CompactionKind, SELF_COMPACT_CONTINUATION_TEXT,
 };
-use crate::conversation::Conversation;
+use crate::conversation::message::{
+    Message, MessageContent, MessageErrorKind, MessageMetadata, SystemNotificationType, ToolRequest,
+};
+use crate::conversation::{merge_consecutive_messages, Conversation};
 use crate::providers::base::Provider;
 use crate::session::session_manager::SessionType;
 use crate::session::Session;
-use oi_kit_agent::inference::record_chat_usage;
-use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
-use oi_kit_providers::model::ModelConfig;
+use oi_kit_providers::conversation::unanswered_tool_requests;
 
 pub const SELF_COMPACT_TOOL_NAME: &str = "self_compact_and_resume";
 pub const SELF_COMPACT_PROMPT_MAX_CHARS: usize = 16_000;
@@ -37,11 +43,123 @@ pub const SELF_COMPACTED_NOTE_TEXT: &str = "Context self-compacted.";
 
 pub const SELF_COMPACT_OP_NAME: &str = "self_compact";
 pub const NOTE_ARMED: &str = "armed";
+pub const NOTE_REQUEST: &str = "request";
 pub const NOTE_OUTCOME: &str = "outcome";
 pub const NOTE_TURNS_BEFORE: &str = "turns_before";
 
 pub const OUTCOME_FAILED: &str = "failed";
 pub const OUTCOME_SKIPPED: &str = "skipped";
+
+pub fn is_self_compact_request(message: &Message) -> bool {
+    message
+        .metadata
+        .operation_note(SELF_COMPACT_OP_NAME, NOTE_REQUEST)
+        .is_some()
+}
+
+pub fn awaits_self_compact_reply(conversation: &Conversation) -> bool {
+    conversation
+        .messages()
+        .iter()
+        .rev()
+        .find(|message| message.is_agent_visible())
+        .is_some_and(is_self_compact_request)
+}
+
+fn has_active_compaction_request(messages: &[Message]) -> bool {
+    messages.iter().any(|message| {
+        message.is_agent_visible()
+            && message
+                .metadata
+                .operation_note("compaction", "request")
+                .is_some()
+    })
+}
+
+fn abandon_messages(messages: &[Message]) -> Result<Vec<GooseEffect>> {
+    messages
+        .iter()
+        .filter(|message| message.is_agent_visible() || message.is_user_visible())
+        .map(|message| {
+            let message_id = message
+                .id
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("persisted self-compact message has no id"))?;
+            Ok(ConversationEffect::SetMessageVisibility {
+                message_id,
+                user_visible: false,
+                agent_visible: false,
+            }
+            .into())
+        })
+        .collect()
+}
+
+fn trailing_error_reason(conversation: &Conversation) -> String {
+    let Some(last) = conversation.last() else {
+        return "compaction failed".to_string();
+    };
+    if let Some(error) = last.error() {
+        return error.message.clone();
+    }
+    let text = last.as_concat_text();
+    if text.trim().is_empty() {
+        "compaction failed".to_string()
+    } else {
+        text
+    }
+}
+
+fn build_compacted_conversation(
+    messages: &[Message],
+    request_index: Option<usize>,
+    mut summary: Message,
+    prompt: &str,
+    turns_before: u32,
+    emit: &Emitter,
+) -> Conversation {
+    let mut new_messages = Vec::with_capacity(messages.len() + 4);
+    for (idx, msg) in messages.iter().enumerate() {
+        let mut metadata = msg.metadata.clone().with_agent_invisible();
+        if request_index.is_some_and(|req_idx| idx >= req_idx) {
+            metadata.user_visible = false;
+        }
+        new_messages.push(msg.clone().with_metadata(metadata));
+    }
+
+    let max_created = new_messages
+        .iter()
+        .map(|m| m.created)
+        .max()
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
+
+    summary.metadata = MessageMetadata::agent_only().with_compaction_summary();
+    if summary.created < max_created {
+        summary.created = max_created;
+    }
+
+    let mut continuation = Message::assistant()
+        .with_text(SELF_COMPACT_CONTINUATION_TEXT)
+        .with_metadata(MessageMetadata::agent_only());
+    if continuation.created < summary.created {
+        continuation.created = summary.created;
+    }
+    let continuation_created = continuation.created;
+
+    let (merged, _issues) = merge_consecutive_messages(vec![summary, continuation]);
+    new_messages.extend(merged);
+
+    let note = emit.message(self_compacted_note_message(continuation_created));
+    let resume = emit.message(self_compact_resume_message(
+        prompt,
+        note.created,
+        turns_before,
+    ));
+    new_messages.push(note);
+    new_messages.push(resume);
+
+    Conversation::new_unvalidated(new_messages)
+}
 
 pub fn self_compact_tool() -> Tool {
     let schema: JsonObject = serde_json::from_value(serde_json::json!({
@@ -214,25 +332,15 @@ pub fn self_compact_available(session: &Session, provider: &dyn Provider) -> boo
 }
 
 fn has_unanswered_tool_requests(messages: &[Message]) -> bool {
-    let answered: std::collections::HashSet<&str> = messages
-        .iter()
-        .flat_map(Message::get_tool_response_ids)
-        .collect();
-
-    messages
-        .iter()
-        .filter(|message| message.role == Role::Assistant)
-        .flat_map(|message| &message.content)
-        .filter_map(MessageContent::as_tool_request)
-        .any(|request| {
-            !answered.contains(request.id.as_str()) && !request.was_executed_externally()
-        })
+    unanswered_tool_requests(messages).next().is_some()
 }
 
 pub struct SelfCompactOperation {
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
     max_turns: u32,
+    templates: Templates,
+    mode: CompactionMode,
     outcome_yielded: AtomicBool,
 }
 
@@ -242,8 +350,184 @@ impl SelfCompactOperation {
             provider,
             model_config,
             max_turns,
+            templates: Templates::default(),
+            mode: CompactionMode::InBand,
             outcome_yielded: AtomicBool::new(false),
         }
+    }
+
+    pub fn with_templates(mut self, templates: Templates) -> Self {
+        self.templates = templates;
+        self
+    }
+
+    pub fn with_mode(mut self, mode: CompactionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    fn request_message(&self, prompt: &str) -> Message {
+        let mut request = Message::user()
+            .with_text(&self.templates.request)
+            .with_metadata(MessageMetadata::agent_only());
+        request.metadata.hide_response = true;
+        request.metadata.set_operation_note(
+            SELF_COMPACT_OP_NAME,
+            NOTE_REQUEST,
+            serde_json::json!(prompt),
+        );
+        request
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_standalone(
+        &self,
+        session: &Session,
+        conversation: &Conversation,
+        summarize_end: usize,
+        request_index: Option<usize>,
+        prompt: &str,
+        turns_before: u32,
+        emit: &Emitter,
+    ) -> Result<OperationResult<GooseEffect>> {
+        let span = chat_span(
+            self.provider.as_ref(),
+            &self.model_config,
+            &session.id,
+            "compaction",
+        );
+
+        let to_summarize =
+            Conversation::new_unvalidated(conversation.messages()[..summarize_end].to_vec());
+
+        let compact_result = tokio::select! {
+            biased;
+            _ = emit.cancelled() => {
+                Err(anyhow::anyhow!("cancelled"))
+            }
+            res = compact_messages_with_kind(
+                self.provider.as_ref(),
+                &self.model_config,
+                &session.id,
+                &to_summarize,
+                CompactionKind::SelfRequested,
+            ).instrument(span.clone()) => res,
+        };
+
+        match compact_result {
+            Ok(compaction) => {
+                record_chat_usage(&span, &compaction.usage);
+
+                let summary = compaction
+                    .conversation
+                    .messages()
+                    .iter()
+                    .rev()
+                    .find(|m| m.is_compaction_summary())
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("standalone compaction produced no summary"))?;
+
+                let new_conversation = build_compacted_conversation(
+                    conversation.messages(),
+                    request_index,
+                    summary,
+                    prompt,
+                    turns_before,
+                    emit,
+                );
+
+                applied([
+                    GooseEffect::RecordUsage(Box::new(compaction.usage)),
+                    GooseEffect::CompactConversation(new_conversation),
+                ])
+            }
+            Err(err) => {
+                span.record("error.type", "compaction_error");
+                let is_cancelled = emit.cancel_token().is_cancelled();
+                let reason = if is_cancelled {
+                    "cancelled"
+                } else {
+                    &err.to_string()
+                };
+                self.outcome_yielded.store(true, Ordering::SeqCst);
+                let mut effects = match request_index {
+                    Some(idx) => abandon_messages(&conversation.messages()[idx..])?,
+                    None => Vec::new(),
+                };
+                let notice = emit.message(self_compact_failed_notice(reason, prompt));
+                effects.push(notice.into());
+                yielded_with(effects)
+            }
+        }
+    }
+
+    async fn harvest(
+        &self,
+        session: &Session,
+        conversation: &Conversation,
+        request_index: usize,
+        prompt: &str,
+        emit: &Emitter,
+    ) -> Result<OperationResult<GooseEffect>> {
+        let messages = conversation.messages();
+        let turn = messages_since_kickoff(conversation)?;
+        let turn_start = messages.len() - turn.len();
+
+        let replies: Vec<&Message> = messages[request_index + 1..]
+            .iter()
+            .filter(|message| message.role == Role::Assistant && message.error_kind().is_none())
+            .collect();
+
+        if let Some(kind) = trailing_error(conversation) {
+            if kind != MessageErrorKind::ContextLengthExceeded {
+                let reason = trailing_error_reason(conversation);
+                let mut effects = abandon_messages(&messages[request_index..])?;
+                self.outcome_yielded.store(true, Ordering::SeqCst);
+                let notice = emit.message(self_compact_failed_notice(&reason, prompt));
+                effects.push(notice.into());
+                return yielded_with(effects);
+            }
+        } else if replies.is_empty() {
+            return not_applicable();
+        }
+
+        let turns_before = assistant_turn_count(&messages[turn_start..request_index]);
+        let text = replies
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(MessageContent::as_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let unusable = trailing_error(conversation).is_some()
+            || text.trim().is_empty()
+            || replies.iter().any(|message| {
+                message.is_tool_call() || message.metadata.output_token_limit_reached
+            });
+
+        if unusable {
+            return self
+                .run_standalone(
+                    session,
+                    conversation,
+                    request_index,
+                    Some(request_index),
+                    prompt,
+                    turns_before,
+                    emit,
+                )
+                .await;
+        }
+
+        let summary = summary_message(&text, &self.templates.summary);
+        let new_conversation = build_compacted_conversation(
+            messages,
+            Some(request_index),
+            summary,
+            prompt,
+            turns_before,
+            emit,
+        );
+        applied([GooseEffect::CompactConversation(new_conversation)])
     }
 }
 
@@ -275,9 +559,17 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
         };
         if let Some(prompt) = armed_prompt(messages) {
             self.outcome_yielded.store(true, Ordering::SeqCst);
-            let notice = self_compact_failed_notice("cancelled", &prompt);
-            let notice = emit.message(notice);
-            vec![notice.into()]
+            let all = conversation.messages();
+            let turn_start = all.len() - messages.len();
+            let mut effects = all
+                .iter()
+                .rposition(|message| message.is_agent_visible() && is_self_compact_request(message))
+                .filter(|&idx| idx >= turn_start)
+                .and_then(|idx| abandon_messages(&all[idx..]).ok())
+                .unwrap_or_default();
+            let notice = emit.message(self_compact_failed_notice("cancelled", &prompt));
+            effects.push(notice.into());
+            effects
         } else {
             Vec::new()
         }
@@ -289,7 +581,32 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
         conversation: &Conversation,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
+        let all_messages = conversation.messages();
         let messages = messages_since_kickoff(conversation)?;
+        let turn_start = all_messages.len() - messages.len();
+
+        if let Some(request_index) = all_messages
+            .iter()
+            .rposition(|message| message.is_agent_visible() && is_self_compact_request(message))
+        {
+            if request_index < turn_start {
+                return applied(abandon_messages(&all_messages[request_index..turn_start])?);
+            }
+            let prompt = all_messages[request_index]
+                .metadata
+                .operation_note(SELF_COMPACT_OP_NAME, NOTE_REQUEST)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| armed_prompt(messages))
+                .unwrap_or_default();
+            return self
+                .harvest(session, conversation, request_index, &prompt, emit)
+                .await;
+        }
+
+        if has_active_compaction_request(messages) {
+            return not_applicable();
+        }
 
         if let Some(prompt) = armed_prompt(messages) {
             if !has_unanswered_tool_requests(messages) {
@@ -315,88 +632,31 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
 
                 emit.message(self_compact_progress_notice());
 
-                let span = chat_span(
-                    self.provider.as_ref(),
-                    &self.model_config,
-                    &session.id,
-                    "compaction",
-                );
-
-                let compact_result = tokio::select! {
-                    biased;
-                    _ = emit.cancelled() => {
-                        Err(anyhow::anyhow!("cancelled"))
-                    }
-                    res = compact_messages_with_kind(
-                        self.provider.as_ref(),
-                        &self.model_config,
-                        &session.id,
-                        conversation,
-                        CompactionKind::SelfRequested,
-                    ).instrument(span.clone()) => res,
-                };
-
-                match compact_result {
-                    Ok(compaction) => {
-                        record_chat_usage(&span, &compaction.usage);
-
+                return match self.mode {
+                    CompactionMode::InBand => applied([self.request_message(&prompt).into()]),
+                    CompactionMode::Standalone => {
                         let turns = assistant_turn_count(messages);
-                        let max_created = compaction
-                            .conversation
-                            .messages()
-                            .iter()
-                            .map(|m| m.created)
-                            .max()
-                            .unwrap_or_else(|| chrono::Utc::now().timestamp());
-
-                        let note = emit.message(self_compacted_note_message(max_created));
-                        let resume =
-                            emit.message(self_compact_resume_message(&prompt, note.created, turns));
-
-                        let mut new_messages = compaction.conversation.messages().clone();
-                        new_messages.push(note);
-                        new_messages.push(resume);
-                        let new_conversation = Conversation::new_unvalidated(new_messages);
-
-                        return applied([
-                            GooseEffect::RecordUsage(Box::new(compaction.usage)),
-                            GooseEffect::CompactConversation(new_conversation),
-                        ]);
+                        self.run_standalone(
+                            session,
+                            conversation,
+                            conversation.len(),
+                            None,
+                            &prompt,
+                            turns,
+                            emit,
+                        )
+                        .await
                     }
-                    Err(err) => {
-                        span.record("error.type", "compaction_error");
-                        let is_cancelled = emit.cancel_token().is_cancelled();
-                        let reason = if is_cancelled {
-                            "cancelled"
-                        } else {
-                            &err.to_string()
-                        };
-                        self.outcome_yielded.store(true, Ordering::SeqCst);
-                        let notice = self_compact_failed_notice(reason, &prompt);
-                        let notice = emit.message(notice);
-                        return yielded_with([notice.into()]);
-                    }
-                }
+                };
             }
         }
 
-        let answered: std::collections::HashSet<&str> = messages
-            .iter()
-            .flat_map(Message::get_tool_response_ids)
-            .collect();
-
-        let self_compact_requests: Vec<ToolRequest> = messages
-            .iter()
-            .filter(|message| message.role == Role::Assistant)
-            .flat_map(|message| &message.content)
-            .filter_map(MessageContent::as_tool_request)
+        let self_compact_requests: Vec<ToolRequest> = unanswered_tool_requests(messages)
             .filter(|request| {
-                !answered.contains(request.id.as_str())
-                    && !request.was_executed_externally()
-                    && request
-                        .tool_call
-                        .as_ref()
-                        .is_ok_and(|call| call.name == SELF_COMPACT_TOOL_NAME)
+                request
+                    .tool_call
+                    .as_ref()
+                    .is_ok_and(|call| call.name == SELF_COMPACT_TOOL_NAME)
             })
             .cloned()
             .collect();
@@ -814,5 +1074,36 @@ pub(crate) mod tests {
 
         let effects = op.finalize_cancellation(&session, &conv, &emit).await;
         assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn test_awaits_self_compact_reply_tracks_latest_agent_visible_message() {
+        let mut req = Message::user()
+            .with_text("compact request")
+            .with_metadata(MessageMetadata::agent_only());
+        req.metadata.hide_response = true;
+        req.metadata
+            .set_operation_note(SELF_COMPACT_OP_NAME, NOTE_REQUEST, json!("resume prompt"));
+
+        let conv_awaiting = Conversation::new_unvalidated(vec![
+            Message::user().with_text("kickoff"),
+            req.clone(),
+            Message::assistant()
+                .with_text("user-only notice")
+                .user_only(),
+        ]);
+        assert!(awaits_self_compact_reply(&conv_awaiting));
+
+        let conv_replied = Conversation::new_unvalidated(vec![
+            Message::user().with_text("kickoff"),
+            req.clone(),
+            Message::assistant().with_text("summary").agent_only(),
+        ]);
+        assert!(!awaits_self_compact_reply(&conv_replied));
+
+        let hidden_req = req.with_metadata(MessageMetadata::invisible());
+        let conv_hidden =
+            Conversation::new_unvalidated(vec![Message::user().with_text("kickoff"), hidden_req]);
+        assert!(!awaits_self_compact_reply(&conv_hidden));
     }
 }
