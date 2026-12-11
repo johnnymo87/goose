@@ -604,7 +604,9 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
                 .await;
         }
 
-        if has_active_compaction_request(messages) {
+        if has_active_compaction_request(messages)
+            || super::ops_rolling_memory::awaits_rolling_memory_reply(conversation)
+        {
             return not_applicable();
         }
 
