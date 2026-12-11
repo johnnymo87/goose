@@ -140,7 +140,8 @@ impl StoredRow {
             || metadata
                 .get("operations")
                 .and_then(|ops| ops.get("rolling_memory"))
-                .is_some()
+                .and_then(|rm| rm.as_object())
+                .is_some_and(|rm| rm.contains_key("folded") || rm.contains_key("part"))
     }
 }
 
@@ -1193,6 +1194,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fx.trash_kind("p2").await, "compaction");
+
+        // An abandoned rolling_memory request (no folded/part marker) must NOT block undo.
+        let fx = Fixture::new().await;
+        three_turns(&fx).await;
+        let pool = fx.pool().await;
+        sqlx::query(
+            "UPDATE messages SET metadata_json = json_set(metadata_json, '$.operations', json('{\"rolling_memory\":{\"request\":{\"kickoffId\":\"p3\"}}}')) WHERE message_id = 'r3'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(
+            fx.sm
+                .trash_turn(&fx.session_id, "p2", false)
+                .await
+                .is_ok(),
+            "abandoned rolling_memory request must not block undo"
+        );
     }
 
     #[tokio::test]

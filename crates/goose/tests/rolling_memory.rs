@@ -27,8 +27,10 @@ use tempfile::TempDir;
 #[allow(dead_code)]
 struct CapturedRequest {
     is_memory: bool,
+    is_in_band_memory: bool,
     system: String,
     messages: Vec<Message>,
+    tools: Vec<Tool>,
 }
 
 type ResponseQueue = Arc<Mutex<VecDeque<Result<(Message, ProviderUsage), ProviderError>>>>;
@@ -108,21 +110,33 @@ impl MockRollingProvider {
             .count()
     }
 
-    fn handle_request(
-        &self,
-        system: &str,
-        messages: &[Message],
-    ) -> Result<(Message, ProviderUsage), ProviderError> {
-        let is_memory = system.contains("## Your memory")
+    fn classify_request(system: &str, messages: &[Message]) -> (bool, bool) {
+        let is_standalone = system.contains("## Your memory")
             || messages.iter().any(|m| {
                 m.as_concat_text()
                     .contains("Write your memory of the history in the system prompt.")
             });
+        let is_in_band = !is_standalone
+            && messages
+                .iter()
+                .any(|m| m.as_concat_text().contains(rolling::IN_BAND_REQUEST_MARKER));
+        (is_standalone || is_in_band, is_in_band)
+    }
+
+    fn handle_request(
+        &self,
+        system: &str,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<(Message, ProviderUsage), ProviderError> {
+        let (is_memory, is_in_band_memory) = Self::classify_request(system, messages);
 
         self.requests.lock().unwrap().push(CapturedRequest {
             is_memory,
+            is_in_band_memory,
             system: system.to_string(),
             messages: messages.to_vec(),
+            tools: tools.to_vec(),
         });
 
         if is_memory {
@@ -169,13 +183,9 @@ impl Provider for MockRollingProvider {
         _model_config: &ModelConfig,
         system: &str,
         messages: &[Message],
-        _tools: &[Tool],
+        tools: &[Tool],
     ) -> Result<(Message, ProviderUsage), ProviderError> {
-        let is_memory = system.contains("## Your memory")
-            || messages.iter().any(|m| {
-                m.as_concat_text()
-                    .contains("Write your memory of the history in the system prompt.")
-            });
+        let (is_memory, _) = Self::classify_request(system, messages);
         if is_memory
             && self
                 .block_memory_call
@@ -194,7 +204,7 @@ impl Provider for MockRollingProvider {
                 }
             }
         }
-        self.handle_request(system, messages)
+        self.handle_request(system, messages, tools)
     }
 
     async fn stream(
@@ -202,13 +212,9 @@ impl Provider for MockRollingProvider {
         _model_config: &ModelConfig,
         system: &str,
         messages: &[Message],
-        _tools: &[Tool],
+        tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        let is_memory = system.contains("## Your memory")
-            || messages.iter().any(|m| {
-                m.as_concat_text()
-                    .contains("Write your memory of the history in the system prompt.")
-            });
+        let (is_memory, _) = Self::classify_request(system, messages);
         if is_memory
             && self
                 .block_memory_call
@@ -227,7 +233,7 @@ impl Provider for MockRollingProvider {
                 }
             }
         }
-        let (msg, usage) = self.handle_request(system, messages)?;
+        let (msg, usage) = self.handle_request(system, messages, tools)?;
         Ok(stream_from_single_message(msg, usage))
     }
 }
@@ -351,6 +357,7 @@ fn build_long_message(role: rmcp::model::Role, text_prefix: &str, repeat_words: 
 }
 
 #[tokio::test]
+#[serial_test::parallel(rolling_env)]
 async fn rolling_fold_happens_and_next_call_sees_memory_plus_tail() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let services = isolated_services(&temp_dir);
@@ -516,6 +523,7 @@ async fn rolling_fold_happens_and_next_call_sees_memory_plus_tail() -> Result<()
 }
 
 #[tokio::test]
+#[serial_test::parallel(rolling_env)]
 async fn rolling_off_by_default_no_memory_call() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let services = isolated_services(&temp_dir);
@@ -564,6 +572,7 @@ async fn rolling_off_by_default_no_memory_call() -> Result<()> {
 }
 
 #[tokio::test]
+#[serial_test::serial(rolling_env)]
 async fn rolling_skips_threshold_auto_compaction() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let _guard = env_lock::lock_env([("GOOSE_AUTO_COMPACT_THRESHOLD", Some("0.001"))]);
@@ -652,6 +661,7 @@ async fn rolling_skips_threshold_auto_compaction() -> Result<()> {
 }
 
 #[tokio::test]
+#[serial_test::parallel(rolling_env)]
 async fn rolling_failure_proceeds_and_counts() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let services = isolated_services(&temp_dir);
@@ -820,6 +830,7 @@ async fn rolling_failure_proceeds_and_counts() -> Result<()> {
 }
 
 #[tokio::test]
+#[serial_test::parallel(rolling_env)]
 async fn rolling_metrics_use_retained_form() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let services = isolated_services(&temp_dir);
@@ -926,6 +937,7 @@ async fn rolling_metrics_use_retained_form() -> Result<()> {
 }
 
 #[tokio::test]
+#[serial_test::parallel(rolling_env)]
 async fn rolling_cancel_during_memory_call_drops_cleanly() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let services = isolated_services(&temp_dir);
@@ -970,6 +982,7 @@ async fn rolling_cancel_during_memory_call_drops_cleanly() -> Result<()> {
             ratio: 1.45,
             consecutive_failures: 1,
             failed_at_estimate: Some(25_000),
+            ..Default::default()
         },
     );
     services
@@ -1055,10 +1068,33 @@ async fn rolling_cancel_during_memory_call_drops_cleanly() -> Result<()> {
         "no memory call usage recorded"
     );
 
+    // 4. Assert the cancelled turn's prompt was restored to agent_visible = true
+    // and any in-band rolling request was abandoned (hidden from both audiences).
+    let cancelled_prompt = conv
+        .messages()
+        .iter()
+        .find(|m| {
+            m.as_concat_text()
+                .contains("Prompt while memory call is cancelled")
+        })
+        .expect("cancelled prompt must remain in conversation");
+    assert!(
+        cancelled_prompt.is_agent_visible() && cancelled_prompt.is_user_visible(),
+        "cancelled prompt must be restored to agent_visible and user_visible"
+    );
+    assert!(
+        conv.messages()
+            .iter()
+            .filter(|m| m.as_concat_text().contains(rolling::IN_BAND_REQUEST_MARKER))
+            .all(|m| !m.is_agent_visible() && !m.is_user_visible()),
+        "cancelled in-band rolling request must be abandoned"
+    );
+
     Ok(())
 }
 
 #[tokio::test]
+#[serial_test::parallel(rolling_env)]
 async fn rolling_decide_skip_yields_no_folding_notice_and_no_memory_call() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let services = isolated_services(&temp_dir);
@@ -1165,6 +1201,7 @@ async fn rolling_decide_skip_yields_no_folding_notice_and_no_memory_call() -> Re
 }
 
 #[tokio::test]
+#[serial_test::parallel(rolling_env)]
 async fn rolling_fires_only_once_across_turns() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let services = isolated_services(&temp_dir);
@@ -1289,6 +1326,913 @@ async fn rolling_fires_only_once_across_turns() -> Result<()> {
     assert_eq!(
         compaction_rows, 1,
         "must have exactly one is_compaction row in ledger across both turns"
+    );
+
+    Ok(())
+}
+
+fn strip_cache_control(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => serde_json::Value::Object(
+            m.iter()
+                .filter(|(k, _)| k.as_str() != "cache_control")
+                .map(|(k, val)| (k.clone(), strip_cache_control(val)))
+                .collect(),
+        ),
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.iter().map(strip_cache_control).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+#[tokio::test]
+#[serial_test::parallel(rolling_env)]
+async fn rolling_in_band_preserves_anthropic_cache_prefix_turn_context_and_max_turns() -> Result<()>
+{
+    let temp_dir = TempDir::new()?;
+    let services = isolated_services(&temp_dir);
+
+    let messages = vec![
+        build_long_message(rmcp::model::Role::User, "turn 1 prompt alpha", 1500),
+        build_long_message(rmcp::model::Role::Assistant, "turn 1 reply alpha", 1500),
+        build_long_message(rmcp::model::Role::User, "turn 2 prompt beta", 1500),
+        build_long_message(rmcp::model::Role::Assistant, "turn 2 reply beta", 1500),
+    ];
+
+    let session = setup_test_session(
+        &services,
+        &temp_dir,
+        "test-inband-prefix",
+        messages,
+        Some(Usage::new(Some(8_000), Some(500), Some(8_500))),
+    )
+    .await?;
+
+    let mut s = services
+        .session_manager
+        .get_session(&session.id, false)
+        .await?;
+    rolling::write_settings(
+        &mut s.extension_data,
+        Some(RollingMemorySettings {
+            budget_tokens: 12_000,
+            tail_tokens: 3_000,
+        }),
+    );
+    services
+        .session_manager
+        .update(&session.id)
+        .extension_data(s.extension_data)
+        .apply()
+        .await?;
+
+    let provider = Arc::new(MockRollingProvider::new());
+    // Turn 3 stays under budget on entry, then pushes usage over budget with signed thinking.
+    let turn3_reply = Message::assistant()
+        .with_thinking("reasoning before answering turn 3", "sig_turn3")
+        .with_text(format!("turn 3 reply gamma {}", "content ".repeat(1500)));
+    let turn3_usage = ProviderUsage::new(
+        "claude-opus-5-5".to_string(),
+        Usage::new(Some(24_000), Some(1_000), Some(25_000))
+            .with_cache_tokens(Some(20_000), Some(4_000)),
+    )
+    .with_finish_reasons(vec!["end_turn".to_string()]);
+    provider.queue_main_response(Ok((turn3_reply, turn3_usage)));
+
+    services
+        .update_provider(
+            provider.clone(),
+            ModelConfig::new("claude-opus-5-5"),
+            &session.id,
+        )
+        .await?;
+
+    let session_config = SessionConfig {
+        id: session.id.clone(),
+        schedule_id: None,
+        max_turns: Some(1),
+    };
+
+    // Turn 3: normal call (Call 0) that warms the prefix and pushes usage past budget.
+    let s3 = services
+        .reply(
+            build_long_message(rmcp::model::Role::User, "turn 3 prompt gamma", 1500),
+            session_config.clone(),
+            None,
+        )
+        .await?;
+    tokio::pin!(s3);
+    while let Some(ev) = s3.next().await {
+        ev?;
+    }
+
+    // Turn 4: triggers in-band rolling fold (Call 1) and main reply (Call 2) within max_turns=1.
+    let s4 = services
+        .reply(
+            Message::user().with_text("Turn 4 prompt delta"),
+            session_config,
+            None,
+        )
+        .await?;
+    tokio::pin!(s4);
+    while let Some(ev) = s4.next().await {
+        ev?;
+    }
+
+    let calls = provider.captured_requests();
+    assert_eq!(calls.len(), 3, "expected Turn 3 + in-band fold + Turn 4");
+    assert!(!calls[0].is_memory);
+    assert!(calls[1].is_in_band_memory, "fold must run in-band");
+    assert!(!calls[2].is_memory);
+
+    // Wire-format Anthropic prefix invariance between Call 0 and Call 1.
+    let mc = ModelConfig::new("claude-opus-5-5");
+    let req0 = oi_kit_providers::formats::anthropic::create_request(
+        "anthropic",
+        &mc,
+        &calls[0].system,
+        &calls[0].messages,
+        &calls[0].tools,
+        oi_kit_providers::formats::anthropic::AnthropicFormatOptions::default(),
+    )?;
+    let req1 = oi_kit_providers::formats::anthropic::create_request(
+        "anthropic",
+        &mc,
+        &calls[1].system,
+        &calls[1].messages,
+        &calls[1].tools,
+        oi_kit_providers::formats::anthropic::AnthropicFormatOptions::default(),
+    )?;
+    let c0 = strip_cache_control(&req0);
+    let c1 = strip_cache_control(&req1);
+    assert_eq!(c0["tools"], c1["tools"], "Anthropic tools must match");
+    assert_eq!(c0["system"], c1["system"], "Anthropic system must match");
+    let m0 = c0["messages"].as_array().unwrap();
+    let m1 = c1["messages"].as_array().unwrap();
+    assert!(m1.len() > m0.len(), "fold request appends after Turn 3");
+    for (idx, msg) in m0.iter().enumerate() {
+        assert_eq!(
+            msg, &m1[idx],
+            "Anthropic prefix message {idx} must match verbatim"
+        );
+    }
+
+    // Post-fold Call 2 must keep its <turn-context> alongside the reissued prompt.
+    let last_call2_text = calls[2].messages.last().unwrap().as_concat_text();
+    assert!(
+        last_call2_text.contains("Turn 4 prompt delta"),
+        "post-fold main call must carry Turn 4 prompt"
+    );
+    assert!(
+        last_call2_text.contains("<turn-context>"),
+        "post-fold main call must preserve <turn-context>"
+    );
+
+    // Verify usage_ledger: 1 compaction row, 2 non-compaction rows.
+    let pool = open_test_db(&temp_dir).await?;
+    let compaction_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM usage_ledger WHERE session_id = ? AND is_compaction = 1",
+    )
+    .bind(&session.id)
+    .fetch_one(&pool)
+    .await?;
+    let normal_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM usage_ledger WHERE session_id = ? AND is_compaction = 0 AND COALESCE(cost_source, '') != 'carried_forward'",
+    )
+    .bind(&session.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(compaction_rows, 1);
+    assert_eq!(normal_rows, 2);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::parallel(rolling_env)]
+async fn rolling_in_band_cold_prefix_guard_and_observed_1h_ttl() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let services = isolated_services(&temp_dir);
+    let now = chrono::Utc::now().timestamp();
+
+    // Case 1: 10 minutes idle with default 5m TTL -> standalone (cold guard trips).
+    let mut cold_msgs = vec![
+        build_long_message(rmcp::model::Role::User, "cold turn 1 prompt", 1500),
+        build_long_message(rmcp::model::Role::Assistant, "cold turn 1 reply", 1500),
+        build_long_message(rmcp::model::Role::User, "cold turn 2 prompt", 1500),
+        build_long_message(rmcp::model::Role::Assistant, "cold turn 2 reply", 1500),
+    ];
+    for m in &mut cold_msgs {
+        m.created = now - 600;
+    }
+    cold_msgs[3].metadata.usage = Some(Box::new(MessageUsage {
+        input_tokens: Some(24_000),
+        output_tokens: Some(1_000),
+        total_tokens: Some(25_000),
+        ..Default::default()
+    }));
+    let s_cold = setup_test_session(
+        &services,
+        &temp_dir,
+        "test-cold-guard",
+        cold_msgs,
+        Some(Usage::new(Some(24_000), Some(1_000), Some(25_000))),
+    )
+    .await?;
+    let mut ext = s_cold.extension_data.clone();
+    rolling::write_settings(
+        &mut ext,
+        Some(RollingMemorySettings {
+            budget_tokens: 12_000,
+            tail_tokens: 3_000,
+        }),
+    );
+    services
+        .session_manager
+        .update(&s_cold.id)
+        .extension_data(ext)
+        .apply()
+        .await?;
+    let p_cold = Arc::new(MockRollingProvider::new());
+    services
+        .update_provider(p_cold.clone(), ModelConfig::new("mock-model"), &s_cold.id)
+        .await?;
+    let stream = services
+        .reply(
+            Message::user().with_text("Cold wake"),
+            SessionConfig {
+                id: s_cold.id.clone(),
+                schedule_id: None,
+                max_turns: None,
+            },
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while stream.next().await.is_some() {}
+    let mem_call = p_cold
+        .captured_requests()
+        .into_iter()
+        .find(|r| r.is_memory)
+        .expect("fold call");
+    assert!(
+        !mem_call.is_in_band_memory,
+        "10m idle on 5m TTL must fall back to standalone"
+    );
+
+    // Case 2: 10 minutes idle with observed 1h TTL -> in-band!
+    let mut warm_1h_msgs = vec![
+        build_long_message(rmcp::model::Role::User, "warm1h turn 1 prompt", 1500),
+        build_long_message(rmcp::model::Role::Assistant, "warm1h turn 1 reply", 1500),
+        build_long_message(rmcp::model::Role::User, "warm1h turn 2 prompt", 1500),
+        build_long_message(rmcp::model::Role::Assistant, "warm1h turn 2 reply", 1500),
+    ];
+    for m in &mut warm_1h_msgs {
+        m.created = now - 600;
+    }
+    warm_1h_msgs[3].metadata.usage = Some(Box::new(MessageUsage {
+        input_tokens: Some(24_000),
+        output_tokens: Some(1_000),
+        total_tokens: Some(25_000),
+        ..Default::default()
+    }));
+    let s_1h = setup_test_session(
+        &services,
+        &temp_dir,
+        "test-1h-guard",
+        warm_1h_msgs,
+        Some(Usage::new(Some(24_000), Some(1_000), Some(25_000))),
+    )
+    .await?;
+    let mut ext = s_1h.extension_data.clone();
+    rolling::write_settings(
+        &mut ext,
+        Some(RollingMemorySettings {
+            budget_tokens: 12_000,
+            tail_tokens: 3_000,
+        }),
+    );
+    rolling::write_state(
+        &mut ext,
+        &rolling::RollingState {
+            last_cache_ttl_secs: Some(3600),
+            last_cache_ttl_key: Some(rolling::cache_ttl_observation_key(
+                "mock-rolling",
+                &ModelConfig::new("mock-model"),
+            )),
+            ..Default::default()
+        },
+    );
+    services
+        .session_manager
+        .update(&s_1h.id)
+        .extension_data(ext)
+        .apply()
+        .await?;
+    let p_1h = Arc::new(MockRollingProvider::new());
+    services
+        .update_provider(p_1h.clone(), ModelConfig::new("mock-model"), &s_1h.id)
+        .await?;
+    let stream = services
+        .reply(
+            Message::user().with_text("Warm 1h wake"),
+            SessionConfig {
+                id: s_1h.id.clone(),
+                schedule_id: None,
+                max_turns: None,
+            },
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while stream.next().await.is_some() {}
+    let mem_call = p_1h
+        .captured_requests()
+        .into_iter()
+        .find(|r| r.is_memory)
+        .expect("fold call");
+    assert!(
+        mem_call.is_in_band_memory,
+        "10m idle on observed 1h TTL must run in-band"
+    );
+
+    // Case 3: normal call reporting cache_creation.ephemeral_1h_input_tokens updates state.
+    let mut usage_1h = ProviderUsage::new(
+        "mock-model".to_string(),
+        Usage::new(Some(4_000), Some(100), Some(4_100)).with_cache_tokens(Some(3_000), Some(1_000)),
+    )
+    .with_finish_reasons(vec!["end_turn".to_string()]);
+    let mut additional = serde_json::Map::new();
+    additional.insert(
+        "cache_creation".to_string(),
+        serde_json::json!({"ephemeral_1h_input_tokens": 1000}),
+    );
+    usage_1h.additional_data = Some(additional);
+    p_cold.queue_main_response(Ok((
+        Message::assistant().with_text("observed 1h reply"),
+        usage_1h,
+    )));
+    let stream = services
+        .reply(
+            Message::user().with_text("Trigger 1h observation"),
+            SessionConfig {
+                id: s_cold.id.clone(),
+                schedule_id: None,
+                max_turns: None,
+            },
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while stream.next().await.is_some() {}
+    let reloaded = services
+        .session_manager
+        .get_session(&s_cold.id, false)
+        .await?;
+    assert_eq!(
+        rolling::read_state(&reloaded.extension_data).last_cache_ttl_secs,
+        Some(3600)
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::parallel(rolling_env)]
+async fn rolling_in_band_fallbacks_on_overflow_empty_tool_call_and_output_limit() -> Result<()> {
+    let cases: Vec<(&str, Result<(Message, ProviderUsage), ProviderError>)> = vec![
+        (
+            "overflow",
+            Err(ProviderError::ContextLengthExceeded("too long".to_string())),
+        ),
+        (
+            "empty",
+            Ok((
+                Message::assistant().with_text("   "),
+                ProviderUsage::new(
+                    "mock-model".to_string(),
+                    Usage::new(Some(1000), Some(10), Some(1010)),
+                ),
+            )),
+        ),
+        (
+            "tool-call",
+            Ok((
+                Message::assistant().with_tool_request(
+                    "rogue_1",
+                    Ok(rmcp::model::CallToolRequestParams::new("shell")),
+                ),
+                ProviderUsage::new(
+                    "mock-model".to_string(),
+                    Usage::new(Some(1000), Some(50), Some(1050)),
+                ),
+            )),
+        ),
+        (
+            "output-limit",
+            Ok((
+                {
+                    let mut m = Message::assistant().with_text("truncated memory...");
+                    m.metadata.output_token_limit_reached = true;
+                    m
+                },
+                ProviderUsage::new(
+                    "mock-model".to_string(),
+                    Usage::new(Some(1000), Some(16_000), Some(17_000)),
+                ),
+            )),
+        ),
+        (
+            "oversized",
+            Ok((
+                Message::assistant().with_text("word ".repeat(20_000)),
+                ProviderUsage::new(
+                    "mock-model".to_string(),
+                    Usage::new(Some(1000), Some(20_000), Some(21_000)),
+                ),
+            )),
+        ),
+        (
+            "abnormal-finish",
+            Ok((
+                {
+                    let mut m = Message::assistant().with_text("partial abnormal");
+                    m.metadata.set_operation_note(
+                        oi_kit_agent::empty_response::RESPONSE_RECOVERY_OPERATION,
+                        oi_kit_agent::empty_response::ABNORMAL_FINISH_REASON_NOTE,
+                        serde_json::json!("MALFORMED_FUNCTION_CALL"),
+                    );
+                    m
+                },
+                ProviderUsage::new(
+                    "mock-model".to_string(),
+                    Usage::new(Some(1000), Some(20), Some(1020)),
+                ),
+            )),
+        ),
+    ];
+
+    for (label, first_mem_response) in cases {
+        let temp_dir = TempDir::new()?;
+        let services = isolated_services(&temp_dir);
+        let mut messages = vec![
+            build_long_message(rmcp::model::Role::User, "fallback turn 1 prompt", 1500),
+            build_long_message(rmcp::model::Role::Assistant, "fallback turn 1 reply", 1500),
+            build_long_message(rmcp::model::Role::User, "fallback turn 2 prompt", 1500),
+            build_long_message(rmcp::model::Role::Assistant, "fallback turn 2 reply", 1500),
+        ];
+        messages[3].metadata.usage = Some(Box::new(MessageUsage {
+            input_tokens: Some(24_000),
+            output_tokens: Some(1_000),
+            total_tokens: Some(25_000),
+            ..Default::default()
+        }));
+        let session = setup_test_session(
+            &services,
+            &temp_dir,
+            &format!("test-fallback-{label}"),
+            messages,
+            Some(Usage::new(Some(24_000), Some(1_000), Some(25_000))),
+        )
+        .await?;
+        let mut ext = session.extension_data.clone();
+        rolling::write_settings(
+            &mut ext,
+            Some(RollingMemorySettings {
+                budget_tokens: 12_000,
+                tail_tokens: 3_000,
+            }),
+        );
+        services
+            .session_manager
+            .update(&session.id)
+            .extension_data(ext)
+            .apply()
+            .await?;
+
+        let provider = Arc::new(MockRollingProvider::new());
+        provider.queue_memory_response(first_mem_response);
+        services
+            .update_provider(
+                provider.clone(),
+                ModelConfig::new("mock-model"),
+                &session.id,
+            )
+            .await?;
+
+        let stream = services
+            .reply(
+                Message::user().with_text("Turn 3 after fallback"),
+                SessionConfig {
+                    id: session.id.clone(),
+                    schedule_id: None,
+                    max_turns: None,
+                },
+                None,
+            )
+            .await?;
+        tokio::pin!(stream);
+        while let Some(ev) = stream.next().await {
+            ev?;
+        }
+
+        let calls = provider.captured_requests();
+        assert_eq!(
+            calls.len(),
+            3,
+            "case {label}: expected in-band + standalone fallback + main call"
+        );
+        assert!(
+            calls[0].is_in_band_memory,
+            "case {label}: first call in-band"
+        );
+        assert!(
+            calls[1].is_memory && !calls[1].is_in_band_memory,
+            "case {label}: second call standalone fallback"
+        );
+        assert!(!calls[2].is_memory, "case {label}: third call main turn");
+        assert_eq!(
+            rolling::fold_part(&calls[2].messages[0]),
+            Some("recall"),
+            "case {label}: main call sees folded recall"
+        );
+        assert!(
+            calls[2]
+                .messages
+                .last()
+                .unwrap()
+                .as_concat_text()
+                .contains("<turn-context>"),
+            "case {label}: main call preserves <turn-context>"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial(rolling_env)]
+async fn rolling_in_band_env_opt_out_and_fatal_error_skip_runs_main_turn() -> Result<()> {
+    // Part 1: GOOSE_STANDALONE_COMPACTION=true forces standalone directly.
+    {
+        let temp_dir = TempDir::new()?;
+        let _guard = env_lock::lock_env([("GOOSE_STANDALONE_COMPACTION", Some("true"))]);
+        let services = isolated_services(&temp_dir);
+        let mut messages = vec![
+            build_long_message(rmcp::model::Role::User, "optout turn 1 prompt", 1500),
+            build_long_message(rmcp::model::Role::Assistant, "optout turn 1 reply", 1500),
+            build_long_message(rmcp::model::Role::User, "optout turn 2 prompt", 1500),
+            build_long_message(rmcp::model::Role::Assistant, "optout turn 2 reply", 1500),
+        ];
+        messages[3].metadata.usage = Some(Box::new(MessageUsage {
+            input_tokens: Some(24_000),
+            output_tokens: Some(1_000),
+            total_tokens: Some(25_000),
+            ..Default::default()
+        }));
+        let session = setup_test_session(
+            &services,
+            &temp_dir,
+            "test-env-optout",
+            messages,
+            Some(Usage::new(Some(24_000), Some(1_000), Some(25_000))),
+        )
+        .await?;
+        let mut ext = session.extension_data.clone();
+        rolling::write_settings(
+            &mut ext,
+            Some(RollingMemorySettings {
+                budget_tokens: 12_000,
+                tail_tokens: 3_000,
+            }),
+        );
+        services
+            .session_manager
+            .update(&session.id)
+            .extension_data(ext)
+            .apply()
+            .await?;
+        let provider = Arc::new(MockRollingProvider::new());
+        services
+            .update_provider(
+                provider.clone(),
+                ModelConfig::new("mock-model"),
+                &session.id,
+            )
+            .await?;
+        let stream = services
+            .reply(
+                Message::user().with_text("Opt-out turn"),
+                SessionConfig {
+                    id: session.id.clone(),
+                    schedule_id: None,
+                    max_turns: None,
+                },
+                None,
+            )
+            .await?;
+        tokio::pin!(stream);
+        while stream.next().await.is_some() {}
+        let mem = provider
+            .captured_requests()
+            .into_iter()
+            .find(|r| r.is_memory)
+            .expect("memory call");
+        assert!(
+            !mem.is_in_band_memory,
+            "GOOSE_STANDALONE_COMPACTION=true must bypass in-band"
+        );
+    }
+
+    // Part 2: Non-overflow, non-refusal error skips fold cleanly without double-calling standalone.
+    {
+        let temp_dir = TempDir::new()?;
+        let services = isolated_services(&temp_dir);
+        let mut messages = vec![
+            build_long_message(rmcp::model::Role::User, "fatal turn 1 prompt", 1500),
+            build_long_message(rmcp::model::Role::Assistant, "fatal turn 1 reply", 1500),
+            build_long_message(rmcp::model::Role::User, "fatal turn 2 prompt", 1500),
+            build_long_message(rmcp::model::Role::Assistant, "fatal turn 2 reply", 1500),
+        ];
+        messages[3].metadata.usage = Some(Box::new(MessageUsage {
+            input_tokens: Some(24_000),
+            output_tokens: Some(1_000),
+            total_tokens: Some(25_000),
+            ..Default::default()
+        }));
+        let session = setup_test_session(
+            &services,
+            &temp_dir,
+            "test-fatal-skip",
+            messages,
+            Some(Usage::new(Some(24_000), Some(1_000), Some(25_000))),
+        )
+        .await?;
+        let mut ext = session.extension_data.clone();
+        rolling::write_settings(
+            &mut ext,
+            Some(RollingMemorySettings {
+                budget_tokens: 12_000,
+                tail_tokens: 3_000,
+            }),
+        );
+        services
+            .session_manager
+            .update(&session.id)
+            .extension_data(ext)
+            .apply()
+            .await?;
+        let provider = Arc::new(MockRollingProvider::new());
+        provider.queue_memory_response(Err(ProviderError::ExecutionError(
+            "transient upstream 500".to_string(),
+        )));
+        services
+            .update_provider(
+                provider.clone(),
+                ModelConfig::new("mock-model"),
+                &session.id,
+            )
+            .await?;
+
+        let stream = services
+            .reply(
+                Message::user().with_text("Main turn after skipped fold"),
+                SessionConfig {
+                    id: session.id.clone(),
+                    schedule_id: None,
+                    max_turns: None,
+                },
+                None,
+            )
+            .await?;
+        tokio::pin!(stream);
+        while let Some(ev) = stream.next().await {
+            ev?;
+        }
+
+        let calls = provider.captured_requests();
+        assert_eq!(
+            calls.len(),
+            2,
+            "only in-band attempt + main turn (no standalone retry)"
+        );
+        assert!(calls[0].is_in_band_memory);
+        assert!(!calls[1].is_memory);
+        let main_last = calls[1].messages.last().unwrap().as_concat_text();
+        assert!(main_last.contains("Main turn after skipped fold"));
+        assert!(main_last.contains("<turn-context>"));
+
+        let reloaded = services
+            .session_manager
+            .get_session(&session.id, false)
+            .await?;
+        assert_eq!(
+            rolling::read_state(&reloaded.extension_data).consecutive_failures,
+            1
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::parallel(rolling_env)]
+async fn rolling_in_band_stale_request_cleanup_and_second_fold_cuts_at_reissued_prompt(
+) -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let services = isolated_services(&temp_dir);
+
+    let mut hidden_orig = Message::user()
+        .with_id("orig_k1")
+        .with_text("earlier interrupted prompt");
+    hidden_orig.metadata.agent_visible = false;
+    let mut stale_req = Message::user()
+        .with_id("stale_req_1")
+        .with_text(rolling::IN_BAND_REQUEST_MARKER)
+        .with_metadata(goose::conversation::message::MessageMetadata::agent_only());
+    stale_req.metadata.hide_response = true;
+    stale_req.metadata.set_operation_note(
+        rolling::OPERATION_KEY,
+        "request",
+        serde_json::json!({
+            "kickoffId": "orig_k1",
+            "cutMessageId": "u1",
+            "est": 25000,
+            "state": { "ratio": 1.45, "consecutiveFailures": 0, "failedAtEstimate": null },
+            "hiddenIds": ["orig_k1"],
+            "hiddenGenuineIds": ["orig_k1"]
+        }),
+    );
+
+    let messages = vec![
+        Message::user().with_id("u1").with_text("turn 0 prompt"),
+        Message::assistant().with_id("a1").with_text("turn 0 reply"),
+        hidden_orig,
+        stale_req,
+    ];
+    let session = setup_test_session(
+        &services,
+        &temp_dir,
+        "test-stale-cleanup",
+        messages,
+        Some(Usage::new(Some(500), Some(100), Some(600))),
+    )
+    .await?;
+    let mut ext = session.extension_data.clone();
+    rolling::write_settings(
+        &mut ext,
+        Some(RollingMemorySettings {
+            budget_tokens: 100_000,
+            tail_tokens: 30_000,
+        }),
+    );
+    services
+        .session_manager
+        .update(&session.id)
+        .extension_data(ext)
+        .apply()
+        .await?;
+
+    let provider = Arc::new(MockRollingProvider::new());
+    services
+        .update_provider(
+            provider.clone(),
+            ModelConfig::new("mock-model"),
+            &session.id,
+        )
+        .await?;
+
+    let stream = services
+        .reply(
+            Message::user().with_text("Fresh turn after crash"),
+            SessionConfig {
+                id: session.id.clone(),
+                schedule_id: None,
+                max_turns: None,
+            },
+            None,
+        )
+        .await?;
+    tokio::pin!(stream);
+    while let Some(ev) = stream.next().await {
+        ev?;
+    }
+
+    let calls = provider.captured_requests();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].is_memory);
+    let visible_texts: Vec<String> = calls[0]
+        .messages
+        .iter()
+        .map(Message::as_concat_text)
+        .collect();
+    assert!(
+        visible_texts
+            .iter()
+            .any(|t| t.contains("earlier interrupted prompt")),
+        "stale cleanup must restore hidden prompt"
+    );
+    assert!(
+        !visible_texts
+            .iter()
+            .any(|t| t.contains(rolling::IN_BAND_REQUEST_MARKER)),
+        "stale cleanup must abandon stale request"
+    );
+
+    // Part 2: two consecutive in-band folds where the 2nd fold cuts right at the 1st fold's reissued prompt.
+    let mut s2_msgs = vec![
+        build_long_message(rmcp::model::Role::User, "cycle1 turn 1 prompt", 1500),
+        build_long_message(rmcp::model::Role::Assistant, "cycle1 turn 1 reply", 1500),
+        build_long_message(rmcp::model::Role::User, "cycle1 turn 2 prompt", 1500),
+        build_long_message(rmcp::model::Role::Assistant, "cycle1 turn 2 reply", 1500),
+    ];
+    s2_msgs[3].metadata.usage = Some(Box::new(MessageUsage {
+        input_tokens: Some(24_000),
+        output_tokens: Some(1_000),
+        total_tokens: Some(25_000),
+        ..Default::default()
+    }));
+    let s2 = setup_test_session(
+        &services,
+        &temp_dir,
+        "test-second-fold-reissued",
+        s2_msgs,
+        Some(Usage::new(Some(24_000), Some(1_000), Some(25_000))),
+    )
+    .await?;
+    let mut ext2 = s2.extension_data.clone();
+    rolling::write_settings(
+        &mut ext2,
+        Some(RollingMemorySettings {
+            budget_tokens: 12_000,
+            tail_tokens: 3_000,
+        }),
+    );
+    services
+        .session_manager
+        .update(&s2.id)
+        .extension_data(ext2)
+        .apply()
+        .await?;
+    let p2 = Arc::new(MockRollingProvider::new());
+    // Fold 1 main reply pushes usage over budget again so the next turn triggers Fold 2.
+    let big_reply = build_long_message(rmcp::model::Role::Assistant, "cycle1 fold1 reply", 2500);
+    let big_usage = ProviderUsage::new(
+        "mock-model".to_string(),
+        Usage::new(Some(24_000), Some(1_000), Some(25_000))
+            .with_cache_tokens(Some(20_000), Some(4_000)),
+    )
+    .with_finish_reasons(vec!["end_turn".to_string()]);
+    p2.queue_main_response(Ok((big_reply, big_usage)));
+    services
+        .update_provider(p2.clone(), ModelConfig::new("mock-model"), &s2.id)
+        .await?;
+
+    let cfg2 = SessionConfig {
+        id: s2.id.clone(),
+        schedule_id: None,
+        max_turns: None,
+    };
+    // Turn A: triggers Fold 1 (keeps [u2, a2, reissued_TurnA]; reissues Turn A with reissued_prompt=true).
+    let st_a = services
+        .reply(
+            build_long_message(rmcp::model::Role::User, "cycle1 fold1 anchor prompt", 800),
+            cfg2.clone(),
+            None,
+        )
+        .await?;
+    tokio::pin!(st_a);
+    while let Some(ev) = st_a.next().await {
+        ev?;
+    }
+
+    // Turn B: triggers Fold 2; must run in-band, fold [u2, a2], and cut at Turn A's reissued prompt!
+    let st_b = services
+        .reply(Message::user().with_text("cycle2 new prompt"), cfg2, None)
+        .await?;
+    tokio::pin!(st_b);
+    while let Some(ev) = st_b.next().await {
+        ev?;
+    }
+
+    let calls2 = p2.captured_requests();
+    assert_eq!(calls2.len(), 4, "Fold1 + TurnA + Fold2 + TurnB");
+    assert!(calls2[0].is_in_band_memory, "Fold 1 must be in-band");
+    assert!(calls2[2].is_in_band_memory, "Fold 2 must be in-band");
+    assert!(
+        calls2[3]
+            .messages
+            .iter()
+            .any(|m| m.as_concat_text().starts_with("cycle1 fold1 anchor prompt")),
+        "Fold 2 must retain Fold 1's reissued prompt in the verbatim tail"
+    );
+    assert!(
+        !calls2[3]
+            .messages
+            .iter()
+            .any(|m| m.as_concat_text().starts_with("cycle1 turn 2 prompt")),
+        "Fold 2 must fold turn 2 that preceded the reissued prompt"
     );
 
     Ok(())

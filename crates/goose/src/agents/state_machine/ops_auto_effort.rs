@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: skip auto-effort classification during in-band rolling memory fold and ignore turn-context / rolling-memory request rows.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -140,13 +141,17 @@ fn classification_request(messages: &[crate::conversation::message::Message]) ->
     messages
         .iter()
         .rev()
-        .filter(|message| message.is_agent_visible())
+        .filter(|message| {
+            message.is_agent_visible()
+                && !message.is_turn_context()
+                && !super::ops_rolling_memory::is_rolling_memory_request(message)
+        })
         .find_map(|message| {
             let message = message.agent_visible_content();
             matches!(effective_role(&message), EffectiveRole::User)
                 .then(|| message.as_concat_text())
         })
-        .unwrap_or_default()
+        .unwrap_or(kickoff_text)
 }
 
 pub(super) fn current_turn_effort(conversation: &Conversation) -> Option<ThinkingEffort> {
@@ -172,6 +177,9 @@ impl Operation<Session, GooseEffect> for AutoEffortOperation {
         conversation: &Conversation,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
+        if super::ops_rolling_memory::awaits_rolling_memory_reply(conversation) {
+            return not_applicable();
+        }
         let messages = messages_since_kickoff(conversation)?;
         let kickoff = &messages[0];
         if self.message_meta(kickoff, DECISION).is_some()
