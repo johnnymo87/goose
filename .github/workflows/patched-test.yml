@@ -212,6 +212,10 @@ jobs:
             "context_mgmt::rolling::tests::rolling_state_default_absent" \
             "context_mgmt::rolling::tests::rolling_state_invalid_defaults" \
             "context_mgmt::rolling::tests::rolling_state_roundtrip" \
+            "context_mgmt::rolling::tests::rolling_observed_cache_ttl_and_warm_window" \
+            "context_mgmt::rolling::tests::rolling_in_band_boundary_uniqueness_and_render" \
+            "context_mgmt::rolling::tests::rolling_reissued_prompt_is_genuine_and_rebuild_cut_plan_matches" \
+            "agents::state_machine::ops_rolling_memory::tests::test_awaits_rolling_memory_reply_tracks_latest_agent_visible_message" \
             "agents::state_machine::subdirectory_hints::tests::hints_are_appended_to_the_tool_response_for_the_agent_only" \
             "agents::state_machine::subdirectory_hints::tests::hints_already_in_the_conversation_are_not_delivered_again" \
             "agents::state_machine::subdirectory_hints::tests::hints_hidden_from_the_agent_return_with_the_next_call_into_the_directory" \
@@ -298,7 +302,12 @@ jobs:
             "rolling_metrics_use_retained_form" \
             "rolling_cancel_during_memory_call_drops_cleanly" \
             "rolling_decide_skip_yields_no_folding_notice_and_no_memory_call" \
-            "rolling_fires_only_once_across_turns"
+            "rolling_fires_only_once_across_turns" \
+            "rolling_in_band_preserves_anthropic_cache_prefix_turn_context_and_max_turns" \
+            "rolling_in_band_cold_prefix_guard_and_observed_1h_ttl" \
+            "rolling_in_band_fallbacks_on_overflow_empty_tool_call_and_output_limit" \
+            "rolling_in_band_env_opt_out_and_fatal_error_skip_runs_main_turn" \
+            "rolling_in_band_stale_request_cleanup_and_second_fold_cuts_at_reissued_prompt"
 
           run_exact_tests --release -p oi-kit-agent --lib -- \
             "mcp::startup_timeout::tests::test_mcp_client_startup_timeout_format" \
@@ -324,6 +333,7 @@ jobs:
             "formats::anthropic::tests::test_streaming_thinking_from_start_block_without_signature" \
             "formats::anthropic::tests::test_streaming_thinking_text_then_tool_call" \
             "formats::anthropic::tests::test_streaming_redacted_thinking" \
+            "formats::anthropic::tests::cache_breakpoint_placement::get_additional_data_preserves_cache_creation_breakdown" \
             "formats::google::tests::test_abnormal_response_ignores_normal_stop" \
             "formats::google::tests::test_abnormal_response_detects_prompt_feedback_block" \
             "formats::google::tests::test_abnormal_response_detects_abnormal_finish_reason" \

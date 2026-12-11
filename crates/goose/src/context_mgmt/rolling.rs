@@ -33,8 +33,15 @@ pub const MIN_PROGRESS_FRACTION: f64 = 0.2;
 pub const HARD_CAP_FACTOR: f64 = 2.0;
 pub const BACKOFF_AFTER_FAILURES: u32 = 2;
 pub const MEMORY_REQUEST_TEXT: &str = "Write your memory of the history in the system prompt.";
+pub const IN_BAND_REQUEST_MARKER: &str =
+    "This conversation's older history is being folded into rolling memory.";
 /// Key under MessageMetadata.operations marking the rows a fold inserted.
 pub const OPERATION_KEY: &str = "rolling_memory";
+pub const REISSUED_PROMPT_NOTE: &str = "reissued_prompt";
+pub const CACHE_TTL_5M_SECS: u64 = 300;
+pub const CACHE_TTL_1H_SECS: u64 = 3600;
+pub const WARM_MARGIN_5M_SECS: u64 = 60;
+pub const WARM_MARGIN_1H_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,12 +75,20 @@ impl From<RollingMemorySettings> for RollingMemoryDto {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RollingState {
     pub ratio: f64,                      // default DEFAULT_RATIO
     pub consecutive_failures: u32,       // default 0
     pub failed_at_estimate: Option<u64>, // default None
+    /// Effective prompt-cache TTL observed from provider usage (e.g. 3600 when
+    /// Anthropic reports `cache_creation.ephemeral_1h_input_tokens > 0`, 300 on
+    /// `ephemeral_5m_input_tokens > 0`). Keyed by `last_cache_ttl_key` so
+    /// switching provider, model, or configured TTL invalidates stale state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cache_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cache_ttl_key: Option<String>,
 }
 
 impl Default for RollingState {
@@ -82,6 +97,8 @@ impl Default for RollingState {
             ratio: DEFAULT_RATIO,
             consecutive_failures: 0,
             failed_at_estimate: None,
+            last_cache_ttl_secs: None,
+            last_cache_ttl_key: None,
         }
     }
 }
@@ -214,16 +231,22 @@ pub async fn persist_settings(
         .await
 }
 
-/// Role user, agent-visible AND user-visible (this excludes every agent-only nudge: goal/grind
-/// kickoffs and nudges, stop-hook denials, the prompt copy compact_messages preserves, and a fold's
-/// recall row), not turn context, not a steer, has text, has no tool request / tool response
+pub fn is_reissued_prompt(msg: &Message) -> bool {
+    msg.metadata
+        .operation_note(OPERATION_KEY, REISSUED_PROMPT_NOTE)
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+/// Role user, agent-visible AND (user-visible OR a prompt reissued by an in-band rolling fold),
+/// not turn context, not a steer, has text, has no tool request / tool response
 /// content (after agent_visible_content() projection), and is not the final-output nudge
 /// (text == crate::agents::final_output_tool::FINAL_OUTPUT_CONTINUATION_MESSAGE).
 pub fn is_genuine_prompt(msg: &Message) -> bool {
     if msg.role != Role::User {
         return false;
     }
-    if !msg.is_agent_visible() || !msg.is_user_visible() {
+    if !msg.is_agent_visible() || (!msg.is_user_visible() && !is_reissued_prompt(msg)) {
         return false;
     }
     if msg.is_turn_context() || msg.metadata.steer {
@@ -1003,7 +1026,419 @@ pub async fn check(
     }))
 }
 
-async fn persist_state(
+/// Key tying an observed cache TTL to the provider, model, and configured cache_ttl
+/// that produced it, so switching provider/model/config never reuses a stale 1h window.
+pub fn cache_ttl_observation_key(provider_name: &str, model_config: &ModelConfig) -> String {
+    let configured = model_config.cache_ttl().unwrap_or_default();
+    format!(
+        "{}|{}|{}",
+        provider_name, model_config.model_name, configured
+    )
+}
+
+/// Effective prompt-cache TTL observed directly from a provider's usage payload.
+/// Only reads explicit `usage.cache_creation` breakdown fields so providers that do
+/// not emit `cache_creation` return `None` (unknown) rather than falsely claiming 5m.
+pub fn observed_cache_ttl_secs(usage: &ProviderUsage) -> Option<u64> {
+    let cc = usage
+        .additional_data
+        .as_ref()
+        .and_then(|data| data.get("cache_creation"))?;
+    let ephemeral_1h = cc
+        .get("ephemeral_1h_input_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if ephemeral_1h > 0 {
+        return Some(CACHE_TTL_1H_SECS);
+    }
+    let ephemeral_5m = cc
+        .get("ephemeral_5m_input_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if ephemeral_5m > 0 {
+        return Some(CACHE_TTL_5M_SECS);
+    }
+    None
+}
+
+/// Conservative warm-cache window in seconds for deciding whether an in-band fold
+/// will hit the session's cached prefix rather than paying for a cold full-prefix write.
+pub fn effective_warm_window_secs(
+    state: &RollingState,
+    provider_name: &str,
+    model_config: &ModelConfig,
+) -> u64 {
+    if model_config.prompt_cache_disabled() {
+        return 0;
+    }
+    let expected_key = cache_ttl_observation_key(provider_name, model_config);
+    let observed =
+        state
+            .last_cache_ttl_secs
+            .filter(|_| match state.last_cache_ttl_key.as_deref() {
+                Some(key) => key == expected_key,
+                None => false,
+            });
+    let ttl = observed.unwrap_or_else(|| {
+        if model_config.cache_ttl().as_deref() == Some("1h") {
+            CACHE_TTL_1H_SECS
+        } else {
+            CACHE_TTL_5M_SECS
+        }
+    });
+    if ttl >= CACHE_TTL_1H_SECS {
+        ttl.saturating_sub(WARM_MARGIN_1H_SECS)
+    } else {
+        ttl.saturating_sub(WARM_MARGIN_5M_SECS)
+    }
+}
+
+/// True when the last agent-visible non-error assistant message before `turn_start`
+/// completed recently enough that the session's prompt cache is still likely warm.
+pub fn prefix_is_likely_warm(
+    messages: &[Message],
+    turn_start: usize,
+    now_secs: i64,
+    state: &RollingState,
+    provider_name: &str,
+    model_config: &ModelConfig,
+) -> bool {
+    if model_config.prompt_cache_disabled() {
+        return false;
+    }
+    let Some(last_assistant) = messages[..turn_start.min(messages.len())]
+        .iter()
+        .rev()
+        .find(|m| m.is_agent_visible() && m.role == Role::Assistant && m.error_kind().is_none())
+    else {
+        return false;
+    };
+    if let Some(usage) = last_assistant.metadata.usage.as_deref() {
+        if usage.cache_read_tokens == Some(0) && usage.cache_write_tokens == Some(0) {
+            return false;
+        }
+    }
+    if last_assistant.created > now_secs {
+        return false;
+    }
+    let window = effective_warm_window_secs(state, provider_name, model_config);
+    if window == 0 {
+        return false;
+    }
+    let idle_secs = (now_secs - last_assistant.created) as u64;
+    idle_secs <= window
+}
+
+/// Shared memory-writing rules extracted from `compaction_rolling.md` so the standalone
+/// and in-band templates never drift.
+pub fn rolling_memory_rules() -> &'static str {
+    const TEMPLATE: &str = include_str!("../prompts/compaction_rolling.md");
+    const MARKER: &str = "How to write it:";
+    let idx = TEMPLATE
+        .find(MARKER)
+        .expect("compaction_rolling.md must contain 'How to write it:'");
+    TEMPLATE[idx..].trim()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InBandBoundary {
+    pub fold_all: bool,
+    pub cut_message_id: String,
+    pub cut_excerpt: Option<String>,
+    pub cut_time_hint: Option<String>,
+    pub last_folded_excerpt: Option<String>,
+}
+
+fn take_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+fn find_unique_excerpt(target: &str, corpus: &[String], max_chars: usize) -> Option<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let count = |needle: &str| -> usize { corpus.iter().map(|s| s.matches(needle).count()).sum() };
+
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.chars().count() < 12 {
+            continue;
+        }
+        let cand = take_chars(line, max_chars).trim();
+        if cand.chars().count() >= 12 && count(cand) == 1 {
+            return Some(cand.to_string());
+        }
+    }
+
+    let char_offsets: Vec<usize> = trimmed.char_indices().map(|(i, _)| i).collect();
+    let total_chars = char_offsets.len();
+    if total_chars >= 20 {
+        let mut start = 0;
+        while start < total_chars {
+            let end = (start + max_chars).min(total_chars);
+            if end - start >= 20 {
+                let start_byte = char_offsets[start];
+                let end_byte = if end < total_chars {
+                    char_offsets[end]
+                } else {
+                    trimmed.len()
+                };
+                let cand = trimmed[start_byte..end_byte].trim();
+                if cand.chars().count() >= 20 && count(cand) == 1 {
+                    return Some(cand.to_string());
+                }
+            }
+            if end == total_chars {
+                break;
+            }
+            start += 50;
+        }
+    }
+
+    if total_chars <= 400 && count(trimmed) == 1 {
+        return Some(trimmed.to_string());
+    }
+
+    None
+}
+
+fn extract_turn_context_time(messages: &[Message], start: usize, end: usize) -> Option<String> {
+    for msg in &messages[start..end] {
+        if !msg.is_agent_visible() {
+            continue;
+        }
+        if !msg.is_turn_context() {
+            break;
+        }
+        let text = msg.as_concat_text();
+        if let Some(open) = text.find("<current-time>") {
+            let rest = &text[open + "<current-time>".len()..];
+            if let Some(close) = rest.find("</current-time>") {
+                let value = rest[..close].trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Collect all textual content visible to the model inside a message (text blocks,
+/// tool-call arguments, tool-response text, and thinking), so uniqueness checks never
+/// collide with echoed text in a tool result or turn-context block.
+fn message_all_visible_text(msg: &Message) -> String {
+    let projected = msg.agent_visible_content();
+    let mut parts = Vec::new();
+    for block in &projected.content {
+        match block {
+            MessageContentBlock::Text(t) => parts.push(t.text.clone()),
+            MessageContentBlock::Thinking(t) => parts.push(t.thinking.clone()),
+            MessageContentBlock::ToolRequest(req) => {
+                if let Ok(call) = &req.tool_call {
+                    parts.push(call.name.to_string());
+                    if let Some(args) = &call.arguments {
+                        if let Ok(s) = serde_json::to_string(args) {
+                            parts.push(s);
+                        }
+                    }
+                }
+            }
+            MessageContentBlock::ToolResponse(resp) => {
+                if let Ok(result) = &resp.tool_result {
+                    for content in &result.content {
+                        if let Some(text) = content.as_text() {
+                            parts.push(text.text.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+/// Build an unambiguous cut-boundary description for an in-band rolling-memory request.
+/// Returns `None` if no unique excerpt of the first kept message exists across the system
+/// prompt and all visible content of `messages[..turn_start]` (in which case the caller
+/// falls back to standalone folding, which cuts by index).
+pub fn find_in_band_boundary(
+    messages: &[Message],
+    plan: &CutPlan,
+    turn_start: usize,
+    system_prompt: &str,
+) -> Option<InBandBoundary> {
+    let cut_msg = messages.get(plan.cut)?;
+    let cut_message_id = cut_msg.id.clone()?;
+    let prefix_end = turn_start.min(messages.len());
+
+    if plan.cut >= prefix_end {
+        return Some(InBandBoundary {
+            fold_all: true,
+            cut_message_id,
+            cut_excerpt: None,
+            cut_time_hint: None,
+            last_folded_excerpt: None,
+        });
+    }
+
+    let mut corpus: Vec<String> = Vec::with_capacity(prefix_end + 1);
+    if !system_prompt.is_empty() {
+        corpus.push(system_prompt.to_string());
+    }
+    for m in &messages[..prefix_end] {
+        if m.is_agent_visible() {
+            corpus.push(message_all_visible_text(m));
+        }
+    }
+
+    let cut_text = cut_msg.agent_visible_content().as_concat_text();
+    let cut_excerpt = find_unique_excerpt(&cut_text, &corpus, 200)?;
+
+    let cut_time_hint = extract_turn_context_time(messages, plan.cut + 1, prefix_end);
+
+    let last_folded_excerpt = plan
+        .folded
+        .iter()
+        .rev()
+        .filter_map(|&idx| messages.get(idx))
+        .filter(|m| {
+            m.is_agent_visible()
+                && !m.is_turn_context()
+                && fold_part(m) != Some("recall")
+                && fold_part(m) != Some("memory")
+        })
+        .find_map(|m| {
+            let text = m.agent_visible_content().as_concat_text();
+            find_unique_excerpt(&text, &corpus, 160)
+        });
+
+    Some(InBandBoundary {
+        fold_all: false,
+        cut_message_id,
+        cut_excerpt: Some(cut_excerpt),
+        cut_time_hint,
+        last_folded_excerpt,
+    })
+}
+
+pub fn render_in_band_request(
+    boundary: &InBandBoundary,
+    has_previous_memory: bool,
+) -> anyhow::Result<String> {
+    #[derive(Serialize)]
+    struct Context<'a> {
+        fold_all: bool,
+        cut_excerpt: Option<&'a str>,
+        cut_time_hint: Option<&'a str>,
+        last_folded_excerpt: Option<&'a str>,
+        has_previous_memory: bool,
+        rules: &'a str,
+    }
+
+    let context = Context {
+        fold_all: boundary.fold_all,
+        cut_excerpt: boundary.cut_excerpt.as_deref(),
+        cut_time_hint: boundary.cut_time_hint.as_deref(),
+        last_folded_excerpt: boundary.last_folded_excerpt.as_deref(),
+        has_previous_memory,
+        rules: rolling_memory_rules(),
+    };
+
+    crate::prompt_template::render_template("compaction_rolling_request.md", &context)
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Reconstruct a `CutPlan` from a persisted `cut_message_id` over `messages` (the
+/// slice prior to an in-band fold request).
+pub fn rebuild_cut_plan(
+    messages: &[Message],
+    cut_message_id: &str,
+) -> Result<Option<CutPlan>, CutError> {
+    let Some(cut) = messages
+        .iter()
+        .position(|m| m.id.as_deref() == Some(cut_message_id))
+    else {
+        return Ok(None);
+    };
+
+    let folded: Vec<usize> = (0..cut)
+        .filter(|&i| messages[i].is_agent_visible())
+        .collect();
+    if folded.is_empty() {
+        return Ok(None);
+    }
+
+    let mut previous_memory = None;
+    let mut has_new_material = false;
+    for &idx in &folded {
+        let msg = &messages[idx];
+        let is_prev_mem = msg.role == Role::Assistant && fold_part(msg) == Some("memory");
+        let is_prev_recall = fold_part(msg) == Some("recall");
+        if is_prev_mem {
+            previous_memory = Some(idx);
+        }
+        if !is_prev_mem && !is_prev_recall && !msg.is_turn_context() {
+            has_new_material = true;
+        }
+    }
+    if !has_new_material {
+        return Ok(None);
+    }
+
+    check_tool_pairing(messages, cut)?;
+
+    Ok(Some(CutPlan {
+        cut,
+        folded,
+        previous_memory,
+        new_material_o200k: 0,
+        tail_o200k: 0,
+    }))
+}
+
+pub async fn record_observed_cache_ttl(
+    session_manager: &SessionManager,
+    session: &Session,
+    usage: &ProviderUsage,
+) {
+    let Some(ttl_secs) = observed_cache_ttl_secs(usage) else {
+        return;
+    };
+    let Some(model_config) = session.model_config.as_ref() else {
+        return;
+    };
+    let provider_name = session.provider_name.as_deref().unwrap_or("");
+    let key = cache_ttl_observation_key(provider_name, model_config);
+
+    // Re-read from storage so we never overwrite a ratio or consecutive_failures
+    // update persisted earlier in the same state-machine step (e.g. by plan_fold).
+    let fresh = match session_manager.get_session(&session.id, false).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(session_id = %session.id, %e, "failed to reload session before persisting observed cache TTL");
+            return;
+        }
+    };
+    let mut state = read_state(&fresh.extension_data);
+    if state.last_cache_ttl_secs == Some(ttl_secs)
+        && state.last_cache_ttl_key.as_deref() == Some(key.as_str())
+    {
+        return;
+    }
+    state.last_cache_ttl_secs = Some(ttl_secs);
+    state.last_cache_ttl_key = Some(key);
+    if let Err(e) = persist_state(session_manager, &session.id, &state).await {
+        tracing::warn!(session_id = %session.id, %e, "failed to persist observed cache TTL");
+    }
+}
+
+pub async fn persist_state(
     session_manager: &SessionManager,
     session_id: &str,
     state: &RollingState,
@@ -1330,6 +1765,8 @@ mod tests {
             ratio: 1.62,
             consecutive_failures: 1,
             failed_at_estimate: Some(85_000),
+            last_cache_ttl_secs: Some(3600),
+            last_cache_ttl_key: Some("gcp_vertex_ai|claude-opus-5-5|5m".to_string()),
         };
         write_state(&mut data, &state);
         assert_eq!(read_state(&data), state);
@@ -1884,6 +2321,7 @@ mod tests {
             consecutive_failures: 1,
             failed_at_estimate: Some(100_000),
             ratio: 1.45,
+            ..Default::default()
         };
         assert!(!backed_off(&state_1, 105_000, &settings));
 
@@ -1894,6 +2332,7 @@ mod tests {
             consecutive_failures: 2,
             failed_at_estimate: Some(100_000),
             ratio: 1.45,
+            ..Default::default()
         };
         // estimate 110_000 < 120_000 -> backed off (true)
         assert!(backed_off(&state_2, 110_000, &settings));
@@ -1909,6 +2348,7 @@ mod tests {
             consecutive_failures: 2,
             failed_at_estimate: Some(210_000),
             ratio: 1.45,
+            ..Default::default()
         };
         // estimate 205_000 > 2 * 100_000 -> hard cap overrides, returns false
         assert!(!backed_off(&state_high, 205_000, &settings));
@@ -2841,6 +3281,7 @@ mod tests {
             ratio: 1.45,
             consecutive_failures: 2,
             failed_at_estimate: Some(15_000),
+            ..Default::default()
         };
         write_state(&mut session.extension_data, &state);
         session.usage = Usage::new(Some(16_000), Some(100), Some(16_100));
@@ -2917,5 +3358,258 @@ mod tests {
             pending.counts, full_counts,
             "pending counts must match full message counts"
         );
+    }
+
+    #[test]
+    fn rolling_observed_cache_ttl_and_warm_window() {
+        let mut usage_1h = ProviderUsage::new(
+            "claude-opus-5-5".to_string(),
+            Usage::new(Some(10_000), Some(100), Some(10_100))
+                .with_cache_tokens(Some(9_000), Some(1_000)),
+        );
+        let mut additional = serde_json::Map::new();
+        additional.insert(
+            "cache_creation".to_string(),
+            serde_json::json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 1000}),
+        );
+        usage_1h.additional_data = Some(additional);
+        assert_eq!(observed_cache_ttl_secs(&usage_1h), Some(CACHE_TTL_1H_SECS));
+
+        let mut usage_5m = ProviderUsage::new(
+            "claude-opus-5-5".to_string(),
+            Usage::new(Some(10_000), Some(100), Some(10_100))
+                .with_cache_tokens(Some(9_000), Some(1_000)),
+        );
+        let mut additional_5m = serde_json::Map::new();
+        additional_5m.insert(
+            "cache_creation".to_string(),
+            serde_json::json!({"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 0}),
+        );
+        usage_5m.additional_data = Some(additional_5m);
+        assert_eq!(observed_cache_ttl_secs(&usage_5m), Some(CACHE_TTL_5M_SECS));
+
+        // Missing cache_creation breakdown is unknown (None), never falsely overrides configured 1h.
+        let usage_unknown_breakdown = ProviderUsage::new(
+            "claude-opus-5-5".to_string(),
+            Usage::new(Some(10_000), Some(100), Some(10_100))
+                .with_cache_tokens(Some(9_000), Some(1_000)),
+        );
+        assert_eq!(observed_cache_ttl_secs(&usage_unknown_breakdown), None);
+
+        let mc_5m = ModelConfig::new("claude-opus-5-5");
+        let mc_1h = ModelConfig::new("claude-opus-5-5").with_cache_ttl("1h");
+        let mc_disabled = ModelConfig::new("claude-opus-5-5").with_prompt_cache_disabled();
+        let mc_other = ModelConfig::new("gpt-6-sol");
+
+        // Observed 1h wins over configured 5m when (provider, model, configured_ttl) match.
+        let state_1h = RollingState {
+            last_cache_ttl_secs: Some(3600),
+            last_cache_ttl_key: Some(cache_ttl_observation_key("gcp_vertex_ai", &mc_5m)),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_warm_window_secs(&state_1h, "gcp_vertex_ai", &mc_5m),
+            3300
+        );
+        // Switching model or provider invalidates the stale 1h observation.
+        assert_eq!(
+            effective_warm_window_secs(&state_1h, "gcp_vertex_ai", &mc_other),
+            240
+        );
+        assert_eq!(effective_warm_window_secs(&state_1h, "openai", &mc_5m), 240);
+        // Disabled prompt caching always yields 0 / cold.
+        assert_eq!(
+            effective_warm_window_secs(&state_1h, "gcp_vertex_ai", &mc_disabled),
+            0
+        );
+
+        // Observed 5m wins over configured 1h when key matches (e.g. proxy leg ignoring 1h).
+        let state_5m = RollingState {
+            last_cache_ttl_secs: Some(300),
+            last_cache_ttl_key: Some(cache_ttl_observation_key("gcp_vertex_ai", &mc_1h)),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_warm_window_secs(&state_5m, "gcp_vertex_ai", &mc_1h),
+            240
+        );
+
+        // Unobserved falls back to model_config.cache_ttl().
+        let state_none = RollingState::default();
+        assert_eq!(
+            effective_warm_window_secs(&state_none, "gcp_vertex_ai", &mc_5m),
+            240
+        );
+        assert_eq!(
+            effective_warm_window_secs(&state_none, "gcp_vertex_ai", &mc_1h),
+            3300
+        );
+
+        let mut a = Message::assistant().with_text("prior reply");
+        a.created = 10_000;
+        let msgs = vec![
+            Message::user().with_text("prior"),
+            a,
+            Message::user().with_text("new"),
+        ];
+        assert!(prefix_is_likely_warm(
+            &msgs,
+            2,
+            10_200,
+            &state_none,
+            "gcp_vertex_ai",
+            &mc_5m
+        ));
+        assert!(!prefix_is_likely_warm(
+            &msgs,
+            2,
+            10_200,
+            &state_none,
+            "gcp_vertex_ai",
+            &mc_disabled
+        ));
+        assert!(!prefix_is_likely_warm(
+            &msgs,
+            2,
+            10_300,
+            &state_none,
+            "gcp_vertex_ai",
+            &mc_5m
+        ));
+        assert!(prefix_is_likely_warm(
+            &msgs,
+            2,
+            13_200,
+            &state_1h,
+            "gcp_vertex_ai",
+            &mc_5m
+        ));
+        assert!(!prefix_is_likely_warm(
+            &msgs,
+            2,
+            13_400,
+            &state_1h,
+            "gcp_vertex_ai",
+            &mc_5m
+        ));
+    }
+
+    #[test]
+    fn rolling_in_band_boundary_uniqueness_and_render() {
+        let mut m0 = Message::user().with_id("m0").with_text(
+            r#"<swarm_message v="1" kind="wait.fired" msg_id="aw-111">first</swarm_message>"#,
+        );
+        m0.created = 1000;
+        let mut m1 = Message::assistant()
+            .with_id("m1")
+            .with_text("handled aw-111 cleanly");
+        m1.created = 1010;
+        let mut m2 = Message::user().with_id("m2").with_text(
+            r#"<swarm_message v="1" kind="wait.fired" msg_id="aw-222">second</swarm_message>"#,
+        );
+        m2.created = 1020;
+        let mut tc = Message::user()
+            .with_id("tc2")
+            .with_text("<turn-context>\n<current-time>2026-12-11 15:00:00 -05:00</current-time>\n</turn-context>")
+            .with_metadata(MessageMetadata::agent_only().with_turn_context());
+        tc.created = 1020;
+        let mut m3 = Message::assistant()
+            .with_id("m3")
+            .with_text("handled aw-222");
+        m3.created = 1030;
+        let mut m4 = Message::user().with_id("m4").with_text("new kickoff");
+        m4.created = 1040;
+
+        let msgs = vec![m0, m1, m2, tc, m3, m4];
+        let plan = CutPlan {
+            cut: 2,
+            folded: vec![0, 1],
+            previous_memory: None,
+            new_material_o200k: 100,
+            tail_o200k: 100,
+        };
+        let boundary =
+            find_in_band_boundary(&msgs, &plan, 5, "system prompt").expect("unique boundary");
+        assert!(!boundary.fold_all);
+        assert_eq!(boundary.cut_message_id, "m2");
+        assert!(boundary.cut_excerpt.as_deref().unwrap().contains("aw-222"));
+        assert_eq!(
+            boundary.cut_time_hint.as_deref(),
+            Some("2026-12-11 15:00:00 -05:00")
+        );
+        assert!(boundary
+            .last_folded_excerpt
+            .as_deref()
+            .unwrap()
+            .contains("handled aw-111"));
+
+        let rendered = render_in_band_request(&boundary, true).expect("render");
+        assert!(rendered.starts_with(IN_BAND_REQUEST_MARKER));
+        assert!(rendered.contains("aw-222"));
+        assert!(rendered.contains(rolling_memory_rules()));
+
+        // Duplicate short prompt -> None (falls back to standalone).
+        let dup_msgs = vec![
+            Message::user().with_id("d0").with_text("green light"),
+            Message::assistant().with_id("d1").with_text("ok 1"),
+            Message::user().with_id("d2").with_text("green light"),
+            Message::assistant().with_id("d3").with_text("ok 2"),
+            Message::user().with_id("d4").with_text("new"),
+        ];
+        let dup_plan = CutPlan {
+            cut: 2,
+            folded: vec![0, 1],
+            previous_memory: None,
+            new_material_o200k: 10,
+            tail_o200k: 10,
+        };
+        assert!(find_in_band_boundary(&dup_msgs, &dup_plan, 4, "").is_none());
+
+        // Echoed inside an earlier tool response -> not unique, must fall back to standalone.
+        let tool_echo_msgs = vec![
+            Message::user().with_id("t0").with_tool_response(
+                "call_1",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("unique looking coordinator prompt line"),
+                ])),
+            ),
+            Message::assistant().with_id("t1").with_text("ack"),
+            Message::user()
+                .with_id("t2")
+                .with_text("unique looking coordinator prompt line"),
+            Message::assistant().with_id("t3").with_text("done"),
+            Message::user().with_id("t4").with_text("new"),
+        ];
+        assert!(find_in_band_boundary(&tool_echo_msgs, &dup_plan, 4, "").is_none());
+    }
+
+    #[test]
+    fn rolling_reissued_prompt_is_genuine_and_rebuild_cut_plan_matches() {
+        let mut reissued = Message::user()
+            .with_id("r1")
+            .with_text("reissued turn prompt")
+            .with_metadata(MessageMetadata::agent_only());
+        assert!(
+            !is_genuine_prompt(&reissued),
+            "plain agent_only user message must not be a genuine prompt"
+        );
+        reissued.metadata.set_operation_note(
+            OPERATION_KEY,
+            REISSUED_PROMPT_NOTE,
+            serde_json::json!(true),
+        );
+        assert!(is_genuine_prompt(&reissued));
+
+        let msgs = vec![
+            Message::user().with_id("u0").with_text("old"),
+            Message::assistant().with_id("a0").with_text("old reply"),
+            reissued,
+            Message::assistant().with_id("a1").with_text("reply"),
+        ];
+        let rebuilt = rebuild_cut_plan(&msgs, "r1")
+            .expect("no split tool pair")
+            .expect("cut plan");
+        assert_eq!(rebuilt.cut, 2);
+        assert_eq!(rebuilt.folded, vec![0, 1]);
     }
 }

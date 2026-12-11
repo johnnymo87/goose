@@ -761,7 +761,7 @@ pub fn get_usage(data: &Value) -> Result<Usage> {
 }
 
 /// Anthropic response fields that have no canonical `ProviderUsage` equivalent.
-const ADDITIONAL_USAGE_FIELDS: [&str; 1] = ["service_tier"];
+const ADDITIONAL_USAGE_FIELDS: [&str; 2] = ["service_tier", "cache_creation"];
 
 pub fn input_transformations(message_data: &Value) -> Option<Value> {
     let transformations = message_data.get(INPUT_TRANSFORMATIONS_FIELD)?.as_array()?;
@@ -3833,6 +3833,27 @@ mod tests {
 
             let request_messages = req["messages"].as_array().unwrap();
             assert_eq!(breakpoints(request_messages), vec![(0, 1)]);
+        }
+
+        #[test]
+        fn get_additional_data_preserves_cache_creation_breakdown() {
+            let msg = json!({
+                "usage": {
+                    "input_tokens": 4,
+                    "cache_creation_input_tokens": 2028,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 0,
+                        "ephemeral_1h_input_tokens": 2028
+                    },
+                    "service_tier": "standard"
+                }
+            });
+            let additional = get_additional_data(&msg).expect("additional data");
+            assert_eq!(additional["service_tier"], json!("standard"));
+            assert_eq!(
+                additional["cache_creation"]["ephemeral_1h_input_tokens"],
+                json!(2028)
+            );
         }
     }
 }
