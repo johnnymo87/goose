@@ -150,17 +150,20 @@ pub(crate) fn build_state_machine(
                 compaction_threshold,
             )));
         }
-        operations.push(Arc::new(RollingMemoryOperation::new(
-            session_manager.clone(),
-            provider.clone(),
-            model_config.clone(),
-            Arc::clone(&services),
-        )));
         let mode = if standalone_compaction {
             CompactionMode::Standalone
         } else {
             CompactionMode::InBand
         };
+        operations.push(Arc::new(
+            RollingMemoryOperation::new(
+                session_manager.clone(),
+                provider.clone(),
+                model_config.clone(),
+                Arc::clone(&services),
+            )
+            .with_mode(mode),
+        ));
         let templates = compaction_templates()?;
         operations.push(Arc::new(
             SelfCompactOperation::new(provider.clone(), model_config.clone(), max_turns)
