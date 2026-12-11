@@ -19,16 +19,25 @@ mod imp {
     use std::ffi::OsString;
     use tokio::time::MissedTickBehavior;
 
-    extern "C" {
-        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+    fn tunables_specify_arena_max(value: &OsStr) -> bool {
+        value.to_string_lossy().split(':').any(|entry| {
+            entry
+                .split_once('=')
+                .is_some_and(|(key, val)| key == "glibc.malloc.arena_max" && !val.is_empty())
+        })
     }
 
     pub(super) fn should_cap_arenas_with<F>(get_env: F) -> bool
     where
         F: Fn(&str) -> Option<OsString>,
     {
-        let has_value = |name: &str| get_env(name).is_some_and(|v| !v.is_empty());
-        !has_value("MALLOC_ARENA_MAX") && !has_value("GLIBC_TUNABLES")
+        if get_env("MALLOC_ARENA_MAX").is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+        if get_env("GLIBC_TUNABLES").is_some_and(|v| tunables_specify_arena_max(&v)) {
+            return false;
+        }
+        true
     }
 
     /// Cap glibc ptmalloc2 per-thread arenas before Tokio spawns its worker pool.
@@ -49,7 +58,7 @@ mod imp {
     pub fn trim_heap() -> bool {
         // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free pages
         // across arenas back to the OS via `madvise(MADV_DONTNEED)`.
-        unsafe { malloc_trim(0) != 0 }
+        unsafe { libc::malloc_trim(0) != 0 }
     }
 
     pub struct HeapTrimGuard {
@@ -60,6 +69,23 @@ mod imp {
         fn drop(&mut self) {
             self.handle.abort();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn spawn_periodic_task<F>(interval: Duration, mut on_tick: F) -> HeapTrimGuard
+    where
+        F: FnMut() + Send + 'static,
+    {
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                on_tick();
+            }
+        });
+        HeapTrimGuard { handle }
     }
 
     pub fn spawn_periodic_trim(interval: Duration) -> HeapTrimGuard {
@@ -124,6 +150,13 @@ mod tests {
         assert!(!imp::should_cap_arenas_with(|k| {
             (k == "GLIBC_TUNABLES").then(|| OsString::from("glibc.malloc.arena_max=4"))
         }));
+        assert!(!imp::should_cap_arenas_with(|k| {
+            (k == "GLIBC_TUNABLES")
+                .then(|| OsString::from("glibc.pthread.rseq=0:glibc.malloc.arena_max=4"))
+        }));
+        assert!(imp::should_cap_arenas_with(|k| {
+            (k == "GLIBC_TUNABLES").then(|| OsString::from("glibc.pthread.rseq=0"))
+        }));
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -136,10 +169,30 @@ mod tests {
         let _ = trim_heap();
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[tokio::test]
     async fn periodic_trim_guard_aborts_on_drop() {
-        let guard = spawn_periodic_trim(Duration::from_millis(10));
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_clone = Arc::clone(&ticks);
+        let guard = imp::spawn_periodic_task(Duration::from_millis(10), move || {
+            ticks_clone.fetch_add(1, Ordering::Relaxed);
+        });
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let before_drop = ticks.load(Ordering::Relaxed);
+        assert!(before_drop >= 1, "expected at least one tick before drop");
         drop(guard);
+        tokio::task::yield_now().await;
+        let after_drop = ticks.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(
+            ticks.load(Ordering::Relaxed),
+            after_drop,
+            "task kept ticking after guard drop"
+        );
     }
 }
