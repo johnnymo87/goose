@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: mark in-band self-compaction inference calls as is_compaction.
+// Modified by Jonathan Mohrbacher, 2026: mark in-band self-compaction and rolling-memory inference calls as is_compaction; track observed cache TTL for rolling memory.
 use anyhow::Result;
 use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage as TokenUsage};
 
@@ -29,6 +29,7 @@ pub(super) fn is_compaction(session: &Session, effects: &[GooseEffect]) -> bool 
         || session.conversation.as_ref().is_some_and(|conversation| {
             oi_kit_agent::compaction::awaits_compaction_reply(conversation)
                 || super::ops_self_compact::awaits_self_compact_reply(conversation)
+                || super::ops_rolling_memory::awaits_rolling_memory_reply(conversation)
         })
 }
 
@@ -58,16 +59,32 @@ pub(super) async fn record(
     usage: &ProviderUsage,
     compaction: bool,
 ) -> Result<()> {
+    let awaiting_rolling = session
+        .conversation
+        .as_ref()
+        .is_some_and(super::ops_rolling_memory::awaits_rolling_memory_reply);
+    // Keep session.usage anchored during an in-band rolling fold so a failed
+    // or cancelled fold never clobbers the session's estimate anchor. On a
+    // successful fold, CompactConversation replaces session.usage right after.
+    let current_usage = if awaiting_rolling {
+        session.usage
+    } else {
+        usage.usage
+    };
     let ledger = MessageUsage::from_provider_usage(usage, compaction);
     session_manager
         .record_usage_metrics(
             &session.id,
             session.schedule_id.clone(),
-            usage.usage,
+            current_usage,
             &usage.model,
             &ledger,
         )
         .await?;
+    if !compaction && crate::context_mgmt::rolling::is_on(session) {
+        crate::context_mgmt::rolling::record_observed_cache_ttl(session_manager, session, usage)
+            .await;
+    }
     Ok(())
 }
 

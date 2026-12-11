@@ -52,6 +52,10 @@ static TEMPLATE_REGISTRY: &[(&str, &str)] = &[
         "compaction_rolling.md",
         "Prompt for folding older session history into a first-person memory (rolling memory)",
     ),
+    (
+        "compaction_rolling_request.md",
+        "In-band prompt asking the model to fold older history into rolling memory on the cached prefix",
+    ),
 ];
 
 /// Information about a template including its content and customization status
@@ -307,5 +311,14 @@ mod tests {
             "compaction_rolling.md should render: {:?}",
             result.err()
         );
+
+        let req_template = get_template("compaction_rolling_request.md");
+        assert!(
+            req_template.is_some(),
+            "compaction_rolling_request.md should be registered"
+        );
+        let req_template = req_template.unwrap();
+        let req_content = include_str!("prompts/compaction_rolling_request.md");
+        assert_eq!(req_template.default_content, req_content);
     }
 }
