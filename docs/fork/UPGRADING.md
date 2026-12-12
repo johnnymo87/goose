@@ -199,7 +199,7 @@ As of patched-1.54.0.18:
 | 9 | `_meta.goose.maxTurns` | stall-watch, maven-renovate lane | `goose --lib max_turns_from_meta`; `acp_server_test test_prompt_max_turns_bounds_run` |
 | 10 | fast `session/list` | honk pickers, pigeon | (no dedicated filter; probe `migration`) |
 | 11 | `self_compact_and_resume` (in-band on cached prefix by default, standalone fallback on overflow/empty/tool-call/output-limit; `GOOSE_STANDALONE_COMPACTION=true` escape hatch) | every interactive goose session | `goose --lib ops_self_compact compact_kind`; `--test self_compact` (30 tests incl. Anthropic/Google prefix invariance & fallbacks) |
-| 12 | rolling memory | stall-watch coordinators | `goose --lib rolling`; `--test rolling_memory`; `goose-sdk-types rolling_memory_dto` |
+| 12 | rolling memory (in-band on cached prefix by default when warm, observing Anthropic `cache_creation` TTL; standalone fallback on cold prefix/overflow/refusal/empty/tool-call/output-limit; `GOOSE_STANDALONE_COMPACTION=true` escape hatch) | stall-watch coordinators | `goose --lib rolling ops_rolling_memory`; `--test rolling_memory` (13 tests incl. Anthropic prefix invariance, cold-prefix/1h-TTL guard & fallbacks); `oi-kit-provider-types get_additional_data_preserves_cache_creation_breakdown`; `goose-sdk-types rolling_memory_dto` |
 | 13 | `GOOSE_GLOBAL_SKILLS=false` | maven-renovate lane | `goose --lib global_skill` |
 | 14 | MCP startup timeout, parallel load | honk per-session `/mcp` | `goose --lib mcp_client_startup_timeout` |
 | 15 | `_meta.goose.turnError` | honkd, nvim pickers, stall-watch | `goose --lib turn_error`; `--test turn_error`; `acp_server_test test_prompt_turn_error` |
