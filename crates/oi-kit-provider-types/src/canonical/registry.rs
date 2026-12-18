@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: preserve bundled catalog rows missing from remote/cached models.dev catalogs.
 use super::CanonicalModel;
 use anyhow::{bail, Context, Result};
 use futures::StreamExt;
@@ -13,12 +14,21 @@ const MAX_CATALOG_BYTES: usize = 32 * 1024 * 1024;
 const CATALOG_FILENAME: &str = "models_dev_api.json";
 const ETAG_FILENAME: &str = "models_dev_api.etag";
 
-static ACTIVE_REGISTRY: Lazy<RwLock<Result<CanonicalModelRegistry>>> = Lazy::new(|| {
-    let bundled = zstd::decode_all(
+fn decode_bundled_registry() -> Result<CanonicalModelRegistry> {
+    zstd::decode_all(
         include_bytes!(concat!(env!("OUT_DIR"), "/canonical_models.json.zst")).as_slice(),
     )
     .context("Failed to decompress bundled canonical models JSON")
-    .and_then(|json| CanonicalModelRegistry::from_json(std::str::from_utf8(&json)?));
+    .and_then(|json| CanonicalModelRegistry::from_json(std::str::from_utf8(&json)?))
+}
+
+static BUNDLED_REGISTRY: Lazy<Result<CanonicalModelRegistry>> = Lazy::new(decode_bundled_registry);
+
+static ACTIVE_REGISTRY: Lazy<RwLock<Result<CanonicalModelRegistry>>> = Lazy::new(|| {
+    let bundled = match &*BUNDLED_REGISTRY {
+        Ok(registry) => Ok(registry.clone()),
+        Err(error) => Err(anyhow::anyhow!("{error}")),
+    };
     RwLock::new(bundled)
 });
 
@@ -115,6 +125,14 @@ impl CanonicalModelRegistry {
     pub fn count(&self) -> usize {
         self.models.len()
     }
+
+    pub(crate) fn merge_missing_from(&mut self, fallback: &CanonicalModelRegistry) {
+        for (key, model) in &fallback.models {
+            self.models
+                .entry(key.clone())
+                .or_insert_with(|| model.clone());
+        }
+    }
 }
 
 impl Default for CanonicalModelRegistry {
@@ -123,7 +141,10 @@ impl Default for CanonicalModelRegistry {
     }
 }
 
-fn activate(registry: CanonicalModelRegistry) -> Result<()> {
+fn activate(mut registry: CanonicalModelRegistry) -> Result<()> {
+    if let Ok(bundled) = &*BUNDLED_REGISTRY {
+        registry.merge_missing_from(bundled);
+    }
     *ACTIVE_REGISTRY
         .write()
         .map_err(|_| anyhow::anyhow!("canonical model registry lock poisoned"))? = Ok(registry);
@@ -222,5 +243,46 @@ mod tests {
             r#"[{"id":"invalid","name":"Test","tool_call":true}]"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn merge_missing_from_preserves_bundled_rows_and_prefers_remote() {
+        let bundled = BUNDLED_REGISTRY
+            .as_ref()
+            .expect("bundled registry is valid");
+
+        let bundled_vertex_helium = bundled
+            .get("google-vertex", "gemini-helium")
+            .expect("bundled catalog should contain google-vertex/gemini-helium");
+        assert_eq!(bundled_vertex_helium.limit.context, 1_048_576);
+        assert_eq!(bundled_vertex_helium.limit.output, Some(65_536));
+
+        let mut remote = CanonicalModelRegistry::new();
+
+        let mut remote_google_helium = bundled_vertex_helium.clone();
+        remote_google_helium.id = "google/gemini-helium".to_string();
+        remote_google_helium.limit.context = 512_000;
+        remote.register("google", "gemini-helium", remote_google_helium);
+
+        let mut remote_gpt4o = bundled_vertex_helium.clone();
+        remote_gpt4o.id = "openai/gpt-4o".to_string();
+        remote.register("openai", "gpt-4o", remote_gpt4o);
+
+        assert!(remote.get("google-vertex", "gemini-helium").is_none());
+
+        remote.merge_missing_from(bundled);
+
+        let merged_vertex_helium = remote
+            .get("google-vertex", "gemini-helium")
+            .expect("google-vertex/gemini-helium should be preserved from fallback");
+        assert_eq!(merged_vertex_helium.limit.context, 1_048_576);
+        assert_eq!(merged_vertex_helium.limit.output, Some(65_536));
+
+        let merged_google_helium = remote
+            .get("google", "gemini-helium")
+            .expect("google/gemini-helium should exist");
+        assert_eq!(merged_google_helium.limit.context, 512_000);
+
+        assert!(remote.get("openai", "gpt-4o").is_some());
     }
 }

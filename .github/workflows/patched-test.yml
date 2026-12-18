@@ -88,6 +88,7 @@ jobs:
             "agents::platform_extensions::summon::tests::test_resolve_model_config_recipe_without_thinking_effort_inherits_parent" \
             "agents::platform_extensions::summon::tests::test_recipe_yaml_thinking_effort_parsing" \
             "providers::formats::gcpvertexai::tests::claude_adaptive_thinking_requests_summarized_display" \
+            "providers::formats::gcpvertexai::tests::test_gemini_known_location_inverted_legacy_and_named_models" \
             "agents::reply_parts::tests::toolshim_provider_stream_coalesces_streamed_thinking" \
             "agents::reply_parts::tests::thinking_deltas_before_transient_error_retries_and_succeeds" \
             "agents::reply_parts::tests::signed_thinking_close_before_transient_error_does_not_retry" \
@@ -336,7 +337,12 @@ jobs:
             "formats::google::tests::test_streaming_content_filter_finish_reason_returns_refusal" \
             "formats::google::tests::test_streaming_empty_abnormal_finish_reason_preserves_usage_for_retry" \
             "formats::google::tests::test_streaming_abnormal_finish_reason_with_thinking_does_not_error" \
-            "formats::google::tests::test_response_to_message_refusal_and_empty_abnormal_finish"
+            "formats::google::tests::test_response_to_message_refusal_and_empty_abnormal_finish" \
+            "formats::google::tests::test_gemini_helium_thinking_levels" \
+            "formats::google::tests::test_uses_thinking_level_inverted_legacy_and_named_models" \
+            "model::tests::with_canonical_limits::test_gemini_helium_canonical_limits" \
+            "model::tests::is_reasoning_model::test_gemini_reasoning_model_name_inversion" \
+            "canonical::registry::tests::merge_missing_from_preserves_bundled_rows_and_prefers_remote"
 
           run_exact_tests --release -p goose-cli --lib -- \
             "session::builder::tests::resume_keeps_saved_cache_ttl_when_config_absent"

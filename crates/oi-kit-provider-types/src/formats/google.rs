@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: surface Gemini content-filter refusals, abnormal empty finishes, and log abnormal/empty responses.
+// Modified by Jonathan Mohrbacher, 2026: surface Gemini content-filter refusals, abnormal empty finishes, log abnormal/empty responses, and use catalog-driven/inverted thinking-level rules for newer and non-numeric Gemini models.
 use crate::conversation::token_usage::{ProviderUsage, Usage};
 use crate::documents::{
     document_media_type_is_supported, unsupported_document_text, UNSUPPORTED_MEDIA_TYPE_REASON,
@@ -911,31 +911,27 @@ impl ThinkingLevel {
 }
 
 /// Gemini 3 replaced `thinkingBudget` with `thinkingLevel`, and later
-/// generations keep it, so any major version from 3 up takes the level path.
+/// generations keep it. Delegates directly to [`crate::model::is_current_gemini_reasoning_model`]:
+/// all Gemini models version 3 and up or non-numeric named Gemini models (e.g. Helium)
+/// use thinking levels unless explicitly vetoed by the canonical catalog.
 fn uses_thinking_level(model_name: &str) -> bool {
-    let name = model_name.to_lowercase();
-    let name = name.rsplit('/').next().unwrap_or(&name);
-    name.strip_prefix("gemini-")
-        .map(|rest| {
-            rest.chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-        })
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major >= 3)
+    crate::model::is_current_gemini_reasoning_model(model_name)
 }
 
 /// The catalog lists each model's levels (not every Gemini 4 model has
 /// `xhigh`); without a catalog entry only the levels every thinking-level
 /// model accepts are assumed.
 fn supports_thinking_level(model_name: &str, level: &str) -> bool {
+    let lower = model_name.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
     match crate::canonical::maybe_get_canonical_model("google", model_name)
+        .or_else(|| crate::canonical::maybe_get_canonical_model("gcp_vertex_ai", model_name))
+        .or_else(|| crate::canonical::maybe_get_canonical_model("google", name))
+        .or_else(|| crate::canonical::maybe_get_canonical_model("gcp_vertex_ai", name))
         .and_then(|model| model.reasoning_efforts)
     {
         Some(levels) => levels.iter().any(|value| value == level),
-        None if model_name.to_lowercase().starts_with("gemini-3-pro") => {
-            ["low", "high"].contains(&level)
-        }
+        None if name.starts_with("gemini-3-pro") => ["low", "high"].contains(&level),
         None => ["low", "medium", "high"].contains(&level),
     }
 }
@@ -2601,5 +2597,76 @@ data: [DONE]"#;
         }))
         .expect("non-content-filter abnormal finish returns empty message for retry");
         assert!(empty_malformed.content.is_empty());
+    }
+
+    #[test]
+    fn test_gemini_helium_thinking_levels() {
+        let cases = [
+            (ThinkingEffort::Off, "minimal", false),
+            (ThinkingEffort::Low, "low", true),
+            (ThinkingEffort::Medium, "medium", true),
+            (ThinkingEffort::High, "high", true),
+            (ThinkingEffort::Max, "xhigh", true),
+        ];
+
+        for (effort, expected_level, expected_include_thoughts) in cases {
+            let config = ModelConfig::new("gemini-helium")
+                .with_canonical_limits("google")
+                .with_thinking_effort(effort)
+                .with_temperature(Some(0.2));
+
+            let request = create_request(&config, "system prompt", &[], &[]).unwrap();
+            let gen_config = &request["generationConfig"];
+
+            assert!(
+                gen_config.get("temperature").is_none(),
+                "temperature should be omitted for gemini-helium when effort is {effort:?}"
+            );
+
+            let thinking_config = &gen_config["thinkingConfig"];
+            assert_eq!(
+                thinking_config["thinkingLevel"], expected_level,
+                "for effort {effort:?}"
+            );
+            assert_eq!(
+                thinking_config["includeThoughts"], expected_include_thoughts,
+                "for effort {effort:?}"
+            );
+            assert!(
+                thinking_config.get("thinkingBudget").is_none(),
+                "thinkingBudget should be absent for gemini-helium when effort is {effort:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_uses_thinking_level_inverted_legacy_and_named_models() {
+        for model in [
+            "gemini-1.5-pro",
+            "gemini-2.0-flash",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-embedding-001",
+            "claude-opus-5-5",
+        ] {
+            assert!(
+                !uses_thinking_level(model),
+                "expected uses_thinking_level({model}) == false"
+            );
+        }
+
+        for model in [
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-helium",
+            "google-vertex/gemini-helium",
+            "publishers/google/models/gemini-helium",
+            "gemini-lithium",
+        ] {
+            assert!(
+                uses_thinking_level(model),
+                "expected uses_thinking_level({model}) == true"
+            );
+        }
     }
 }

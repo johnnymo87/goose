@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: invert Gemini reasoning model detection for newer and named Gemini models; unify Gemini generation classification.
 use crate::base::{find_declared_model, ModelInfo, ReasoningFormat};
 use crate::formats::openai::{
     extract_reasoning_effort, is_openai_responses_model, is_xai_reasoning_model,
@@ -324,7 +325,7 @@ impl ModelConfig {
 
         self.is_openai_reasoning_model()
             || self.model_name.to_lowercase().contains("claude")
-            || Self::is_gemini3_reasoning_model_name(&self.model_name)
+            || is_current_gemini_reasoning_model(&self.model_name)
             || self.is_glm_5_3_reasoning_model()
             || self.is_kimi_k3_reasoning_model()
             || is_xai_reasoning_model(&self.model_name)
@@ -360,11 +361,6 @@ impl ModelConfig {
         segments
             .windows(2)
             .any(|segments| segments == ["kimi", "k3"])
-    }
-
-    fn is_gemini3_reasoning_model_name(model_name: &str) -> bool {
-        let lower = model_name.to_lowercase();
-        lower.starts_with("gemini-3") || lower.contains("/gemini-3") || lower.contains("-gemini-3")
     }
 
     pub fn max_output_tokens(&self) -> i32 {
@@ -523,6 +519,93 @@ impl ModelConfig {
             .and_then(|params| params.get(request_key))
             .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiGeneration {
+    Legacy,
+    Embedding,
+    Current,
+}
+
+pub fn extract_gemini_segment(model_name: &str) -> Option<&str> {
+    for (idx, _) in model_name.match_indices("gemini-") {
+        if idx == 0
+            || model_name
+                .as_bytes()
+                .get(idx.saturating_sub(1))
+                .is_some_and(|&b| matches!(b, b'/' | b'-' | b'.'))
+        {
+            let segment = model_name.get(idx..)?;
+            let end = segment.find('/').unwrap_or(segment.len());
+            return segment.get(..end);
+        }
+    }
+    None
+}
+
+/// Classifies a Gemini model name into its generation, or `None` if not a Gemini model.
+///
+/// Matching extracts the `gemini-*` segment. `gemini-embedding*` models map to
+/// [`GeminiGeneration::Embedding`]. Models with major version < 3 map to
+/// [`GeminiGeneration::Legacy`]. Models with major version >= 3 or non-numeric named
+/// Gemini models (like `gemini-helium`, `gemini-lithium`, `gemini-flash`, `gemini-pro`) map to
+/// [`GeminiGeneration::Current`]. Rare legacy named models like
+/// `gemini-robotics-er-1.5-preview` are not in models.dev and would need an explicit
+/// exclusion if ever added.
+pub fn classify_gemini_model(model_name: &str) -> Option<GeminiGeneration> {
+    let lower = model_name.to_lowercase();
+    let segment = extract_gemini_segment(&lower)?;
+
+    if segment.starts_with("gemini-embedding") {
+        return Some(GeminiGeneration::Embedding);
+    }
+
+    let digits: String = segment
+        .strip_prefix("gemini-")
+        .unwrap_or("")
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+
+    if digits.is_empty() {
+        Some(GeminiGeneration::Current)
+    } else if let Ok(major) = digits.parse::<u32>() {
+        Some(if major < 3 {
+            GeminiGeneration::Legacy
+        } else {
+            GeminiGeneration::Current
+        })
+    } else {
+        None
+    }
+}
+
+/// Returns true if `model_name` refers to a current-generation Gemini reasoning model.
+///
+/// Matches only models classified as [`GeminiGeneration::Current`]. Legacy Gemini models
+/// (`gemini-1*`, `gemini-2*`) and embedding models always return `false`.
+/// A current Gemini model is considered a reasoning model unless the canonical catalog
+/// explicitly vetoes it with `reasoning == Some(false)`.
+pub fn is_current_gemini_reasoning_model(model_name: &str) -> bool {
+    let lower = model_name.to_lowercase();
+    match classify_gemini_model(&lower) {
+        Some(GeminiGeneration::Current) => {}
+        _ => return false,
+    }
+
+    let segment = extract_gemini_segment(&lower).unwrap_or(&lower);
+    if let Some(model) = crate::canonical::maybe_get_canonical_model("google", model_name)
+        .or_else(|| crate::canonical::maybe_get_canonical_model("gcp_vertex_ai", model_name))
+        .or_else(|| crate::canonical::maybe_get_canonical_model("google", segment))
+        .or_else(|| crate::canonical::maybe_get_canonical_model("gcp_vertex_ai", segment))
+    {
+        if model.reasoning == Some(false) {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn canonical_output_limit(canonical: &crate::canonical::CanonicalModel) -> Option<i32> {
@@ -1042,6 +1125,36 @@ mod tests {
                 .with_canonical_limits("openai");
             assert_eq!(config.supports_vision, Some(false));
         }
+
+        #[test]
+        fn test_gemini_helium_canonical_limits() {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_MAX_TOKENS", None::<&str>),
+                ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ]);
+
+            for provider in ["gcp_vertex_ai", "google"] {
+                assert_eq!(
+                    crate::context_limit::ContextLimitResolver::new(provider)
+                        .resolve_local("gemini-helium", None),
+                    1_048_576,
+                    "provider {provider}"
+                );
+                assert_eq!(
+                    ModelConfig::new("gemini-helium")
+                        .with_canonical_limits(provider)
+                        .max_output_tokens(),
+                    65_536,
+                    "provider {provider}"
+                );
+                assert!(
+                    ModelConfig::new("gemini-helium")
+                        .with_canonical_limits(provider)
+                        .is_reasoning_model(),
+                    "provider {provider}"
+                );
+            }
+        }
     }
 
     mod is_openai_reasoning_model {
@@ -1138,6 +1251,63 @@ mod tests {
             let mut config = ModelConfig::new("claude-sonnet-4");
             config.reasoning = Some(false);
             assert!(!config.is_reasoning_model());
+        }
+
+        #[test]
+        fn test_gemini_reasoning_model_name_inversion() {
+            let _guard = env_lock::lock_env(ENV_LOCK_KEYS);
+
+            for model in [
+                "gemini-helium",
+                "google-vertex/gemini-helium",
+                "gemini-4-neon",
+                "gemini-3-pro",
+                "gemini-lithium",
+            ] {
+                assert!(
+                    ModelConfig::new(model).is_reasoning_model(),
+                    "expected is_reasoning_model({model}) == true"
+                );
+                assert!(
+                    is_current_gemini_reasoning_model(model),
+                    "expected is_current_gemini_reasoning_model({model}) == true"
+                );
+                assert_eq!(
+                    classify_gemini_model(model),
+                    Some(GeminiGeneration::Current),
+                    "expected classify_gemini_model({model}) == Current"
+                );
+            }
+
+            for model in ["gemini-1.5-pro", "gemini-2.0-flash", "gemini-2.5-flash"] {
+                assert!(
+                    !ModelConfig::new(model).is_reasoning_model(),
+                    "expected is_reasoning_model({model}) == false"
+                );
+                assert!(
+                    !is_current_gemini_reasoning_model(model),
+                    "expected is_current_gemini_reasoning_model({model}) == false"
+                );
+                assert_eq!(
+                    classify_gemini_model(model),
+                    Some(GeminiGeneration::Legacy),
+                    "expected classify_gemini_model({model}) == Legacy"
+                );
+            }
+
+            assert!(
+                !ModelConfig::new("gemini-embedding-001").is_reasoning_model(),
+                "expected is_reasoning_model(gemini-embedding-001) == false"
+            );
+            assert!(
+                !is_current_gemini_reasoning_model("gemini-embedding-001"),
+                "expected is_current_gemini_reasoning_model(gemini-embedding-001) == false"
+            );
+            assert_eq!(
+                classify_gemini_model("gemini-embedding-001"),
+                Some(GeminiGeneration::Embedding),
+            );
+            assert_eq!(classify_gemini_model("claude-opus-5-5"), None);
         }
     }
 }

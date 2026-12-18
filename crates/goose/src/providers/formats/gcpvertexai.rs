@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: test summarized thinking on Vertex Claude path.
+// Modified by Jonathan Mohrbacher, 2026: test summarized thinking on Vertex Claude path; invert GcpVertexAIModel::known_location() so only legacy gemini-1*/gemini-2* map to Iowa and newer/named Gemini models map to Global.
 use super::{anthropic, google};
 use crate::conversation::message::Message;
 use anyhow::{Context, Result};
@@ -107,14 +107,16 @@ impl GcpVertexAIModel {
     ///
     /// Location routing by model family:
     /// - Claude models: Ohio (us-east5)
-    /// - Gemini 3.x models: Global
-    /// - Other Gemini models: Iowa (us-central1)
+    /// - Legacy Gemini models (gemini-1*, gemini-2*): Iowa (us-central1)
+    /// - Newer and named Gemini models (Gemini 3+, 4+, non-numeric names like Helium): Global
     /// - MaaS models: Iowa (us-central1)
     pub fn known_location(&self) -> GcpLocation {
         match self {
             Self::Claude(_) => GcpLocation::Ohio,
-            Self::Gemini(name) if name.starts_with("gemini-3") => GcpLocation::Global,
-            Self::Gemini(_) => GcpLocation::Iowa,
+            Self::Gemini(name) => match oi_kit_providers::model::classify_gemini_model(name) {
+                Some(oi_kit_providers::model::GeminiGeneration::Current) => GcpLocation::Global,
+                _ => GcpLocation::Iowa,
+            },
             Self::MaaS(_, _) => GcpLocation::Iowa,
         }
     }
@@ -373,6 +375,45 @@ mod tests {
 
         let gemini_3_model = GcpVertexAIModel::try_from("gemini-3.1-flash-lite")?;
         assert_eq!(gemini_3_model.known_location(), GcpLocation::Global);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_gemini_known_location_inverted_legacy_and_named_models() -> Result<()> {
+        for model in [
+            "gemini-1.5-pro",
+            "gemini-2.0-flash",
+            "gemini-2.5-flash",
+            "gemini-embedding-001",
+        ] {
+            let m = GcpVertexAIModel::try_from(model)?;
+            assert_eq!(
+                m.known_location(),
+                GcpLocation::Iowa,
+                "expected {model} to map to Iowa"
+            );
+        }
+
+        for model in [
+            "gemini-3.1-flash-lite",
+            "gemini-4-neon",
+            "gemini-helium",
+            "gemini-lithium",
+        ] {
+            let m = GcpVertexAIModel::try_from(model)?;
+            assert_eq!(
+                m.known_location(),
+                GcpLocation::Global,
+                "expected {model} to map to Global"
+            );
+        }
+
+        let claude = GcpVertexAIModel::try_from("claude-sonnet-4@20250514")?;
+        assert_eq!(claude.known_location(), GcpLocation::Ohio);
+
+        let maas = GcpVertexAIModel::try_from("qwen-maas")?;
+        assert_eq!(maas.known_location(), GcpLocation::Iowa);
 
         Ok(())
     }
