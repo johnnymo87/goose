@@ -251,6 +251,8 @@ impl goose::providers::base::ProviderDescriptor for MockRollingProvider {
             setup_steps: vec![],
             setup: None,
             deprecated: None,
+            catalog_provider_id: None,
+            featured: false,
         }
     }
 }
