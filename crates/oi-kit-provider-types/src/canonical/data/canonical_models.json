@@ -110445,6 +110445,46 @@
     }
   },
   {
+    "id": "google-vertex/gemini-helium",
+    "name": "Gemini Helium",
+    "family": "gemini",
+    "attachment": true,
+    "reasoning": true,
+    "reasoning_efforts": [
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+    ],
+    "tool_call": true,
+    "temperature": false,
+    "release_date": "2026-12-18",
+    "last_updated": "2026-12-18",
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio",
+        "pdf"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "open_weights": false,
+    "cost": {
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
+    },
+    "limit": {
+      "context": 1048576,
+      "output": 65536
+    }
+  },
+  {
     "id": "google-vertex/gemini-nano-banana-2.1",
     "name": "Nano Banana 2.1",
     "family": "nano-banana",
@@ -112039,6 +112079,46 @@
       "input": 0.3,
       "output": 2.5,
       "cache_read": 0.03
+    },
+    "limit": {
+      "context": 1048576,
+      "output": 65536
+    }
+  },
+  {
+    "id": "google/gemini-helium",
+    "name": "Gemini Helium",
+    "family": "gemini",
+    "attachment": true,
+    "reasoning": true,
+    "reasoning_efforts": [
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+    ],
+    "tool_call": true,
+    "temperature": false,
+    "release_date": "2026-12-18",
+    "last_updated": "2026-12-18",
+    "modalities": {
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio",
+        "pdf"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "open_weights": false,
+    "cost": {
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
     },
     "limit": {
       "context": 1048576,
