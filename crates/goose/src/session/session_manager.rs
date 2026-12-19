@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: register parent links for provider headers; truncate_conversation_from_message reports whether the message was found and clears stale context usage; truncate/replace move removed rows to the conversation trash and delete_session drops it, trash_turn/restore_trash/list_trash/get_trash.
+// Modified by Jonathan Mohrbacher, 2026: register parent links for provider headers; truncate_conversation_from_message reports whether the message was found and clears stale context usage; truncate/replace move removed rows to the conversation trash and delete_session drops it, trash_turn/restore_trash/list_trash/get_trash; has_folded_history and search_session_history.
 use crate::agents::Container;
 use crate::config::extensions::get_enabled_extensions_with_config;
 use crate::config::paths::Paths;
@@ -801,6 +801,22 @@ impl SessionManager {
                 exclude_session_id,
                 session_types,
             )
+            .await
+    }
+
+    pub async fn has_folded_history(&self, session_id: &str) -> Result<bool> {
+        self.storage.has_folded_history(session_id).await
+    }
+
+    pub async fn search_session_history(
+        &self,
+        session_id: &str,
+        query: &str,
+        limit: Option<usize>,
+        role: Option<&str>,
+    ) -> Result<crate::session::session_history_search::SessionHistorySearchResult> {
+        self.storage
+            .search_session_history(session_id, query, limit, role)
             .await
     }
 
@@ -3141,6 +3157,25 @@ impl SessionStorage {
             session_types,
         )
         .execute()
+        .await
+    }
+
+    pub async fn has_folded_history(&self, session_id: &str) -> Result<bool> {
+        let pool = self.pool().await?;
+        crate::session::session_history_search::has_folded_history(pool, session_id).await
+    }
+
+    pub async fn search_session_history(
+        &self,
+        session_id: &str,
+        query: &str,
+        limit: Option<usize>,
+        role: Option<&str>,
+    ) -> Result<crate::session::session_history_search::SessionHistorySearchResult> {
+        let pool = self.pool().await?;
+        crate::session::session_history_search::search_session_history(
+            pool, session_id, query, limit, role,
+        )
         .await
     }
 

@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: include recipe__final_output and self_compact_and_resume in list_tools.
+// Modified by Jonathan Mohrbacher, 2026: include recipe__final_output, self_compact_and_resume, and search_session_history in list_tools.
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -862,6 +862,28 @@ impl StateMachineServices {
                                 tracing::warn!(
                                     "Extension already registered tool '{}'; skipping built-in self_compact_and_resume",
                                     crate::agents::state_machine::ops_self_compact::SELF_COMPACT_TOOL_NAME
+                                );
+                            }
+                        }
+
+                        if crate::agents::state_machine::ops_session_history_search::session_history_search_available(
+                            &session,
+                            provider.as_ref(),
+                            &self.session_manager,
+                        )
+                        .await
+                        {
+                            if !tools.iter().any(|t| {
+                                t.name
+                                    == crate::agents::state_machine::ops_session_history_search::SESSION_HISTORY_SEARCH_TOOL_NAME
+                            }) {
+                                tools.push(
+                                    crate::agents::state_machine::ops_session_history_search::session_history_search_tool(),
+                                );
+                            } else {
+                                tracing::warn!(
+                                    "Extension already registered tool '{}'; skipping built-in search_session_history",
+                                    crate::agents::state_machine::ops_session_history_search::SESSION_HISTORY_SEARCH_TOOL_NAME
                                 );
                             }
                         }
