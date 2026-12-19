@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: export retry and compaction failure checks for turn errors; self-compaction operation; rolling memory operation; wrap SkillOperation for tool-less sessions.
+// Modified by Jonathan Mohrbacher, 2026: export retry and compaction failure checks for turn errors; self-compaction operation; rolling memory operation; wrap SkillOperation for tool-less sessions; session_history_search operation.
 //! Runs an ordered, re-entrant pipeline over persisted conversation state.
 //!
 //! Callers persist incoming messages, construct `Step`s from their own operations,
@@ -20,6 +20,7 @@ mod ops_recipe;
 mod ops_retry;
 mod ops_rolling_memory;
 pub mod ops_self_compact;
+pub mod ops_session_history_search;
 mod ops_skills;
 mod ops_status;
 mod ops_stop_hook;
@@ -74,6 +75,7 @@ pub(crate) use ops_retry::is_retry_failure_message;
 pub(super) use ops_retry::RetryOperation;
 pub(super) use ops_rolling_memory::RollingMemoryOperation;
 pub(super) use ops_self_compact::{SelfCompactOperation, SelfCompactTurnLimitOperation};
+pub use ops_session_history_search::SessionHistorySearchOperation;
 pub(super) use ops_skills::SkillOperation;
 pub(super) use ops_skills::{GooseSkillSource, NO_SKILLS_HELP};
 pub(super) use ops_status::StatusOperation;

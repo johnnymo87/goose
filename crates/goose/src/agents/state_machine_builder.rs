@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: register self-compaction operation; register RollingMemoryOperation before CompactionOperation.
+// Modified by Jonathan Mohrbacher, 2026: register self-compaction operation; register RollingMemoryOperation before CompactionOperation; register SessionHistorySearchOperation.
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -23,11 +23,11 @@ use crate::agents::state_machine::{
     GooseFinalOutputSchemaSource, GooseInferenceProvider, GooseInferenceRequestPreparer,
     GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
     PlatformExtensionOperation, ProjectOperation, RecipeOperation, RetryOperation,
-    RollingMemoryOperation, SelfCompactOperation, SelfCompactTurnLimitOperation, SkillOperation,
-    SlashCommandOperation, StateMachine, StatusOperation, Step, StopHookOperation,
-    SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation,
-    ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
-    UnhandledToolCallsOperation, NO_SKILLS_HELP,
+    RollingMemoryOperation, SelfCompactOperation, SelfCompactTurnLimitOperation,
+    SessionHistorySearchOperation, SkillOperation, SlashCommandOperation, StateMachine,
+    StatusOperation, Step, StopHookOperation, SubagentOperation, SubdirectoryHintOperation,
+    ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral, ToolDeferralOperation,
+    ToolPairCompactionOperation, UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
@@ -184,6 +184,10 @@ pub(crate) fn build_state_machine(
             .with_mode(mode)
             .with_compact_command(),
         ));
+        operations.push(Arc::new(SessionHistorySearchOperation::new(
+            session_manager.clone(),
+            provider.clone(),
+        )));
     }
     operations.extend([
         Arc::new(

@@ -171,6 +171,20 @@ jobs:
             "agents::state_machine::ops_self_compact::tests::test_finalize_cancellation_guards" \
             "agents::state_machine::ops_self_compact::tests::test_finalize_cancellation_skips_prompt_with_persisted_outcome" \
             "agents::state_machine::ops_self_compact::tests::test_awaits_self_compact_reply_tracks_latest_agent_visible_message" \
+            "session::session_history_search::tests::test_has_folded_history" \
+            "session::session_history_search::tests::test_fts5_ranking_and_snippet_extraction" \
+            "session::session_history_search::tests::test_session_scoping" \
+            "session::session_history_search::tests::test_visibility_and_audience_filtering" \
+            "session::session_history_search::tests::test_role_filtering" \
+            "session::session_history_search::tests::test_query_sanitization_and_and_or_fallback" \
+            "session::session_history_search::tests::test_output_bounds" \
+            "session::session_history_search::tests::test_pure_rust_bm25_fallback_path" \
+            "session::session_history_search::tests::test_folded_rows_query_scales_with_many_messages" \
+            "agents::state_machine::ops_session_history_search::tests::test_session_history_search_tool_schema_and_annotations" \
+            "agents::state_machine::ops_session_history_search::tests::test_validate_args_valid" \
+            "agents::state_machine::ops_session_history_search::tests::test_validate_args_invalid" \
+            "agents::state_machine::ops_session_history_search::tests::test_availability_gating" \
+            "agents::state_machine::ops_session_history_search::tests::test_cancellation_returns_not_applicable" \
             "session::extension_data::tests::test_session_has_zero_extensions" \
             "agents::state_machine::ops_skills::tests::skill_operation_offers_no_tools_or_prompts_when_zero_extensions" \
             "prompt_template::tests::compaction_rolling_template_is_registered" \
@@ -309,6 +323,9 @@ jobs:
             "rolling_in_band_env_opt_out_and_fatal_error_skip_runs_main_turn" \
             "rolling_in_band_stale_request_cleanup_and_second_fold_cuts_at_reissued_prompt" \
             "rolling_compacting_notifications_paired_on_success_error_cancel_and_skip"
+
+          run_exact_tests --release -p goose --features "$F" --test session_history_search -- \
+            "test_session_history_search_end_to_end_after_fold"
 
           run_exact_tests --release -p oi-kit-agent --lib -- \
             "mcp::startup_timeout::tests::test_mcp_client_startup_timeout_format" \

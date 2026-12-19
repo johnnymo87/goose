@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: rolling memory pure planning; memory call; materialize fold; orchestrator.
+// Modified by Jonathan Mohrbacher, 2026: rolling memory pure planning; memory call; materialize fold; orchestrator; compaction receipt referencing search_session_history.
 use crate::conversation::message::{Message, MessageContentBlock, MessageMetadata};
 use crate::conversation::Conversation;
 use crate::session::{ExtensionData, Session, SessionManager};
@@ -793,7 +793,7 @@ pub async fn write_memory_with_retry(
 
 /// Design §5. Returns the conversation to hand to SessionManager::save_compacted_conversation:
 /// - every index in plan.folded, cloned with metadata.with_agent_invisible() (ids unchanged);
-/// - a recall row: Message::user().with_text(format!("What do you remember from {from} to {to}?"))
+/// - a recall row: Message::user().with_text(format!("What do you remember from {from} to {to}?\n({searchable_count} {msg_word} folded; exact text remains searchable via {tool}.)"))
 ///   with MessageMetadata::agent_only(), a generated id, operations note part "recall";
 /// - a memory row: Message::assistant().with_text(memory) with agent_only(), generated id,
 ///   operations note part "memory";
@@ -874,8 +874,37 @@ pub fn fold_rows(
     recall_metadata.set_operation_note(OPERATION_KEY, "from", Value::String(from.clone()));
     recall_metadata.set_operation_note(OPERATION_KEY, "to", Value::String(to.clone()));
 
+    let searchable_count = plan
+        .folded
+        .iter()
+        .filter(|&&idx| {
+            let m = &messages[idx];
+            m.is_user_visible()
+                && !m.is_turn_context()
+                && !m.metadata.compaction_summary
+                && fold_part(m).is_none()
+        })
+        .count();
+
+    let tool =
+        crate::agents::state_machine::ops_session_history_search::SESSION_HISTORY_SEARCH_TOOL_NAME;
+    let recall_text = if searchable_count > 0 {
+        let msg_word = if searchable_count == 1 {
+            "message"
+        } else {
+            "messages"
+        };
+        format!(
+            "What do you remember from {from} to {to}?\n({searchable_count} {msg_word} folded; exact text remains searchable via {tool}.)"
+        )
+    } else {
+        format!(
+            "What do you remember from {from} to {to}?\n(Earlier folded history remains searchable via {tool}.)"
+        )
+    };
+
     let mut recall_msg = Message::user()
-        .with_text(format!("What do you remember from {from} to {to}?"))
+        .with_text(recall_text)
         .with_metadata(recall_metadata)
         .with_generated_id();
     recall_msg.created = pair_created;
@@ -2967,7 +2996,7 @@ mod tests {
         );
         assert_eq!(
             recall.as_concat_text(),
-            "What do you remember from 2026-10-10 to 2026-10-12?"
+            "What do you remember from 2026-10-10 to 2026-10-12?\n(3 messages folded; exact text remains searchable via search_session_history.)"
         );
 
         assert_eq!(memory.role, Role::Assistant);
@@ -3001,7 +3030,7 @@ mod tests {
         let mut msg5_tail = Message::user().with_text("msg5").with_generated_id();
         msg5_tail.created = 1792240800; // 2026-10-17
 
-        let messages2 = vec![prev_mem, msg4, msg5_tail.clone()];
+        let messages2 = vec![prev_mem.clone(), msg4, msg5_tail.clone()];
         let plan2 = CutPlan {
             cut: 2,
             folded: vec![0, 1],
@@ -3034,7 +3063,7 @@ mod tests {
         );
         assert_eq!(
             recall2.as_concat_text(),
-            "What do you remember from 2026-10-10 to 2026-10-16?"
+            "What do you remember from 2026-10-10 to 2026-10-16?\n(1 message folded; exact text remains searchable via search_session_history.)"
         );
         assert_eq!(
             memory2
@@ -3051,6 +3080,23 @@ mod tests {
             Some("2026-10-16")
         );
         assert_eq!(memory2.as_concat_text(), "second fold memory");
+
+        // Edge case: fold where only previous memory row is folded (searchable_count == 0)
+        let messages3 = vec![prev_mem, msg5_tail.clone()];
+        let plan3 = CutPlan {
+            cut: 1,
+            folded: vec![0],
+            previous_memory: Some(0),
+            new_material_o200k: 50,
+            tail_o200k: 50,
+        };
+        let conv3 = fold_rows(&messages3, &plan3, "third fold memory").unwrap();
+        let rows3 = conv3.messages();
+        let recall3 = &rows3[1];
+        assert_eq!(
+            recall3.as_concat_text(),
+            "What do you remember from 2026-10-10 to 2026-10-14?\n(Earlier folded history remains searchable via search_session_history.)"
+        );
     }
 
     #[tokio::test]
