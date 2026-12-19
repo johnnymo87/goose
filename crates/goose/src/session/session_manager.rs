@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: register parent links for provider headers; truncate_conversation_from_message reports whether the message was found and clears stale context usage; truncate/replace move removed rows to the conversation trash and delete_session drops it, trash_turn/restore_trash/list_trash/get_trash; has_folded_history and search_session_history.
+// Modified by Jonathan Mohrbacher, 2026: register parent links for provider headers; truncate_conversation_from_message reports whether the message was found and clears stale context usage; truncate/replace move removed rows to the conversation trash and delete_session drops it, trash_turn/restore_trash/list_trash/get_trash; has_folded_history and search_session_history; update_message_content for in-place content updates.
 use crate::agents::Container;
 use crate::config::extensions::get_enabled_extensions_with_config;
 use crate::config::paths::Paths;
@@ -828,6 +828,17 @@ impl SessionManager {
     {
         self.storage
             .update_message_metadata(id, message_id, f)
+            .await
+    }
+
+    pub async fn update_message_content(
+        &self,
+        id: &str,
+        message_id: &str,
+        content: &[MessageContent],
+    ) -> Result<()> {
+        self.storage
+            .update_message_content(id, message_id, content)
             .await
     }
 
@@ -3215,6 +3226,39 @@ impl SessionStorage {
         .bind(session_id)
         .execute(&mut *tx)
         .await?;
+
+        tx.commit().await?;
+
+        Ok(())
+    }
+
+    async fn update_message_content(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        content: &[MessageContent],
+    ) -> Result<()> {
+        let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let content_json = serde_json::to_string(content)?;
+
+        let result = sqlx::query(
+            "UPDATE messages SET content_json = ? WHERE message_id = ? AND session_id = ?",
+        )
+        .bind(content_json)
+        .bind(message_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            tracing::warn!(
+                session_id,
+                message_id,
+                "update_message_content: no rows affected (message not found)"
+            );
+        }
 
         tx.commit().await?;
 

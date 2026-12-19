@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: skip proactive compaction when rolling memory is active or awaiting in-band self-compaction.
+// Modified by Jonathan Mohrbacher, 2026: skip proactive compaction when rolling memory is active or awaiting in-band self-compaction; apply UpdateMessageContent effect.
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Result;
@@ -129,6 +129,13 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         metadata
                     })
                     .await?;
+                }
+                GooseEffect::UpdateMessageContent {
+                    message_id,
+                    content,
+                } => {
+                    self.update_message_content(&session.id, message_id, content)
+                        .await?;
                 }
                 GooseEffect::SetRecipe(recipe) => {
                     self.update(&session.id)
