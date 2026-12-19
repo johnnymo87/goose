@@ -124,6 +124,10 @@ jobs:
             "acp::server::truncate_from_message::tests::message_id_from_meta_reads_goose_message_id" \
             "acp::server::truncate_from_message::tests::message_id_from_meta_rejects_empty_or_non_string" \
             "acp::server::truncate_from_message::tests::agent_capabilities_advertise_truncate_from_message" \
+            "acp::server::compacting_status::tests::compacting_state_from_notification_reads_bool_data" \
+            "acp::server::compacting_status::tests::compacting_meta_uses_goose_namespace_without_active_run_id" \
+            "acp::server::compacting_status::tests::compacting_tracker_deduplicates_and_clears_on_finish" \
+            "acp::server::compacting_status::tests::compacting_tracker_does_not_arm_when_start_send_fails" \
             "session::session_manager::tests::test_truncate_conversation_from_message_keeps_same_second_previous_rows" \
             "session::conversation_trash::tests::trash_turn_takes_one_turn_and_restore_is_byte_identical" \
             "session::conversation_trash::tests::trash_turn_last_turn_runs_to_end" \
@@ -287,7 +291,8 @@ jobs:
             "test_prompt_max_turns_bounds_run" \
             "test_session_settings_idempotent_prompts_byte_identical" \
             "test_session_settings_templated_recipe_renders_consistently" \
-            "test_session_settings_without_recipe_does_not_rerender_stored_recipe"
+            "test_session_settings_without_recipe_does_not_rerender_stored_recipe" \
+            "test_rolling_memory_emits_acp_compacting_session_info_updates"
 
           run_exact_tests --release -p goose --features "$F" --test rolling_memory -- \
             "rolling_fold_happens_and_next_call_sees_memory_plus_tail" \
@@ -302,7 +307,8 @@ jobs:
             "rolling_in_band_cold_prefix_guard_and_observed_1h_ttl" \
             "rolling_in_band_fallbacks_on_overflow_empty_tool_call_and_output_limit" \
             "rolling_in_band_env_opt_out_and_fatal_error_skip_runs_main_turn" \
-            "rolling_in_band_stale_request_cleanup_and_second_fold_cuts_at_reissued_prompt"
+            "rolling_in_band_stale_request_cleanup_and_second_fold_cuts_at_reissued_prompt" \
+            "rolling_compacting_notifications_paired_on_success_error_cancel_and_skip"
 
           run_exact_tests --release -p oi-kit-agent --lib -- \
             "mcp::startup_timeout::tests::test_mcp_client_startup_timeout_format" \

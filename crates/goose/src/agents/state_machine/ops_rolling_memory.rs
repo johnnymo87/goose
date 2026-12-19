@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: RollingMemoryOperation folds older history into memory at turn start (in-band warm prefix with standalone fallback).
+// Modified by Jonathan Mohrbacher, 2026: RollingMemoryOperation folds older history into memory at turn start (in-band warm prefix with standalone fallback) and emits compacting start/end notification markers.
 //! Folds older conversation history into a first-person memory at turn start when over token budget.
 
 use std::collections::HashSet;
@@ -32,6 +32,18 @@ use crate::session::{Session, SessionManager};
 
 const REQUEST_NOTE: &str = "request";
 const FOLDED_NOTE: &str = "folded";
+
+fn compacting_notification(
+    notification_type: SystemNotificationType,
+    msg: impl Into<String>,
+    compacting: bool,
+) -> Message {
+    Message::assistant().with_system_notification_with_data(
+        notification_type,
+        msg,
+        serde_json::json!({ "compacting": compacting }),
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -340,9 +352,10 @@ impl RollingMemoryOperation {
                 usage,
                 ..
             } => {
-                emit.message(Message::assistant().with_system_notification(
+                emit.message(compacting_notification(
                     SystemNotificationType::InlineMessage,
                     "Memory updated",
+                    false,
                 ));
 
                 let effects = vec![
@@ -364,9 +377,10 @@ impl RollingMemoryOperation {
                     %reason,
                     "rolling memory fold skipped due to failure"
                 );
-                emit.message(Message::assistant().with_system_notification(
+                emit.message(compacting_notification(
                     SystemNotificationType::InlineMessage,
                     format!("Rolling memory fold skipped: {reason}"),
+                    false,
                 ));
 
                 // Ledger only: the failed memory call must not replace the
@@ -395,7 +409,14 @@ impl RollingMemoryOperation {
                 }
                 .into()])
             }
-            FoldOutcome::NotNeeded | FoldOutcome::BackedOff => not_applicable(),
+            FoldOutcome::NotNeeded | FoldOutcome::BackedOff => {
+                emit.message(compacting_notification(
+                    SystemNotificationType::ProgressMessage,
+                    "Rolling memory fold skipped",
+                    false,
+                ));
+                not_applicable()
+            }
         }
     }
 
@@ -416,9 +437,10 @@ impl RollingMemoryOperation {
             %reason,
             "rolling memory fold skipped due to failure"
         );
-        emit.message(Message::assistant().with_system_notification(
+        emit.message(compacting_notification(
             SystemNotificationType::InlineMessage,
             format!("Rolling memory fold skipped: {reason}"),
+            false,
         ));
 
         let mut state = req_meta.state.clone();
@@ -627,10 +649,11 @@ impl RollingMemoryOperation {
             .unwrap()
             .insert(req_meta.kickoff_id.clone());
 
-        emit.message(
-            Message::assistant()
-                .with_system_notification(SystemNotificationType::InlineMessage, "Memory updated"),
-        );
+        emit.message(compacting_notification(
+            SystemNotificationType::InlineMessage,
+            "Memory updated",
+            false,
+        ));
 
         let mut effects = hide_user_visible_slice(&messages[request_index..])?;
         effects.push(GooseEffect::RecordUsage(Box::new(memory.usage)));
@@ -859,10 +882,11 @@ impl RollingMemoryOperation {
             "rolling memory folded in-band"
         );
 
-        emit.message(
-            Message::assistant()
-                .with_system_notification(SystemNotificationType::InlineMessage, "Memory updated"),
-        );
+        emit.message(compacting_notification(
+            SystemNotificationType::InlineMessage,
+            "Memory updated",
+            false,
+        ));
 
         let mut effects = hide_user_visible_slice(&messages[request_index..])?;
         effects.push(GooseEffect::CompactConversation(full_conversation));
@@ -889,7 +913,7 @@ impl Operation<Session, GooseEffect> for RollingMemoryOperation {
         &self,
         _session: &Session,
         conversation: &Conversation,
-        _emit: &Emitter,
+        emit: &Emitter,
     ) -> Vec<GooseEffect> {
         let Ok(turn) = messages_since_kickoff(conversation) else {
             return Vec::new();
@@ -903,6 +927,11 @@ impl Operation<Session, GooseEffect> for RollingMemoryOperation {
         else {
             return Vec::new();
         };
+        emit.message(compacting_notification(
+            SystemNotificationType::ProgressMessage,
+            "Rolling memory fold cancelled",
+            false,
+        ));
         let mut effects = Vec::new();
         // Restore hidden turn messages before abandoning the request so a crash
         // mid-batch never leaves the user's prompt permanently hidden.
@@ -943,6 +972,11 @@ impl Operation<Session, GooseEffect> for RollingMemoryOperation {
                 return applied(effects);
             }
             let Some(req_meta) = parse_request_meta(&all_messages[request_index]) else {
+                emit.message(compacting_notification(
+                    SystemNotificationType::ProgressMessage,
+                    "Rolling memory fold skipped",
+                    false,
+                ));
                 return applied(abandon_slice(&all_messages[request_index..])?);
             };
             return self
@@ -1036,9 +1070,10 @@ impl Operation<Session, GooseEffect> for RollingMemoryOperation {
             SystemNotificationType::InlineMessage,
             "Context is over the rolling memory budget. Folding older history into memory...",
         ));
-        emit.message(Message::assistant().with_system_notification(
+        emit.message(compacting_notification(
             SystemNotificationType::ProgressMessage,
             "goose is compacting the conversation...",
+            true,
         ));
 
         // Attempt in-band fold when configured and the session's prefix is likely warm.
