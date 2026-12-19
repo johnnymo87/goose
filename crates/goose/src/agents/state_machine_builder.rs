@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: register self-compaction operation; register RollingMemoryOperation before CompactionOperation; register SessionHistorySearchOperation.
+// Modified by Jonathan Mohrbacher, 2026: register self-compaction operation; register RollingMemoryOperation before CompactionOperation; register SessionHistorySearchOperation; register OversizedMessageGuardOperation.
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -22,8 +22,8 @@ use crate::agents::state_machine::{
     DoctorOperation, ExpiredToolsOperation, FinalOutputOperation, GooseEffect, GooseExtensions,
     GooseFinalOutputSchemaSource, GooseInferenceProvider, GooseInferenceRequestPreparer,
     GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
-    PlatformExtensionOperation, ProjectOperation, RecipeOperation, RetryOperation,
-    RollingMemoryOperation, SelfCompactOperation, SelfCompactTurnLimitOperation,
+    OversizedMessageGuardOperation, PlatformExtensionOperation, ProjectOperation, RecipeOperation,
+    RetryOperation, RollingMemoryOperation, SelfCompactOperation, SelfCompactTurnLimitOperation,
     SessionHistorySearchOperation, SkillOperation, SlashCommandOperation, StateMachine,
     StatusOperation, Step, StopHookOperation, SubagentOperation, SubdirectoryHintOperation,
     ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral, ToolDeferralOperation,
@@ -143,6 +143,7 @@ pub(crate) fn build_state_machine(
     let mut operations: Vec<Arc<dyn Operation<Session, GooseEffect> + '_>> =
         vec![Arc::new(BangCommandOperation::new("shell", "command"))];
     if !manages_own_context {
+        operations.push(Arc::new(OversizedMessageGuardOperation::new(context_limit)));
         if let Some(decisions) = context_relevance {
             operations.push(Arc::new(ContextRelevanceOperation::new(
                 decisions,

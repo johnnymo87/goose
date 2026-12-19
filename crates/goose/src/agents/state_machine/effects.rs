@@ -1,4 +1,5 @@
-use crate::conversation::message::Message;
+// Modified by Jonathan Mohrbacher, 2026: add UpdateMessageContent effect for in-place message content updates.
+use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::Conversation;
 use crate::providers::base::ProviderUsage;
 use crate::recipe::Recipe;
@@ -10,6 +11,10 @@ pub enum GooseEffect {
     Conversation(ConversationEffect),
     /// Replaces the conversation in place, keeping messages written concurrently.
     CompactConversation(Conversation),
+    UpdateMessageContent {
+        message_id: String,
+        content: Vec<MessageContent>,
+    },
     SetRecipe(Box<Option<Recipe>>),
     SetExtensionState {
         extension_name: &'static str,

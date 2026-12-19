@@ -365,7 +365,18 @@ jobs:
             "formats::google::tests::test_uses_thinking_level_inverted_legacy_and_named_models" \
             "model::tests::with_canonical_limits::test_gemini_helium_canonical_limits" \
             "model::tests::is_reasoning_model::test_gemini_reasoning_model_name_inversion" \
-            "canonical::registry::tests::merge_missing_from_preserves_bundled_rows_and_prefers_remote"
+            "canonical::registry::tests::merge_missing_from_preserves_bundled_rows_and_prefers_remote" \
+            "agents::state_machine::ops_oversized_guard::tests::test_threshold_scaling_and_env_override" \
+            "agents::state_machine::ops_oversized_guard::tests::test_clamp_text_head_tail_marker_and_idempotency" \
+            "agents::state_machine::ops_oversized_guard::tests::test_clamp_text_utf8_multibyte" \
+            "agents::state_machine::ops_oversized_guard::tests::test_clamping_text_content" \
+            "agents::state_machine::ops_oversized_guard::tests::test_clamping_tool_response_text_and_error" \
+            "agents::state_machine::ops_oversized_guard::tests::test_clamping_tool_response_structured_content" \
+            "agents::state_machine::ops_oversized_guard::tests::test_clamping_answered_tool_request_arguments" \
+            "agents::state_machine::ops_oversized_guard::tests::test_skipping_unanswered_tool_request_arguments" \
+            "agents::state_machine::ops_oversized_guard::tests::test_skipping_ineligible_messages" \
+            "agents::state_machine::ops_oversized_guard::tests::test_normal_sized_messages_not_applicable" \
+            "agents::state_machine::ops_oversized_guard::tests::test_session_persistence_and_idempotency_integration"
 
           run_exact_tests --release -p goose-cli --lib -- \
             "session::builder::tests::resume_keeps_saved_cache_ttl_when_config_absent"

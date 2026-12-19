@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: export retry and compaction failure checks for turn errors; self-compaction operation; rolling memory operation; wrap SkillOperation for tool-less sessions; session_history_search operation.
+// Modified by Jonathan Mohrbacher, 2026: export retry and compaction failure checks for turn errors; self-compaction operation; rolling memory operation; wrap SkillOperation for tool-less sessions; session_history_search operation; oversized message guard operation.
 //! Runs an ordered, re-entrant pipeline over persisted conversation state.
 //!
 //! Callers persist incoming messages, construct `Step`s from their own operations,
@@ -14,6 +14,7 @@ mod ops_doctor;
 mod ops_final_output;
 mod ops_llm;
 mod ops_mcp_prompts;
+mod ops_oversized_guard;
 mod ops_platform_extensions;
 mod ops_project;
 mod ops_recipe;
@@ -68,6 +69,7 @@ pub(super) use ops_doctor::DoctorOperation;
 pub(super) use ops_final_output::{recipe_unsupported_message, GooseFinalOutputSchemaSource};
 pub(super) use ops_llm::{GooseInferenceProvider, InferenceRunner};
 pub(super) use ops_mcp_prompts::McpPromptOperation;
+pub(super) use ops_oversized_guard::OversizedMessageGuardOperation;
 pub(super) use ops_platform_extensions::PlatformExtensionOperation;
 pub(super) use ops_project::ProjectOperation;
 pub(super) use ops_recipe::RecipeOperation;
