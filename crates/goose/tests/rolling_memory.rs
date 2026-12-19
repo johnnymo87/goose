@@ -2243,3 +2243,217 @@ async fn rolling_in_band_stale_request_cleanup_and_second_fold_cuts_at_reissued_
 
     Ok(())
 }
+
+fn compacting_markers(events: &[AgentEvent]) -> Vec<bool> {
+    let mut markers = Vec::new();
+    for event in events {
+        if let AgentEvent::Message(msg) = event {
+            for content in &msg.content {
+                if let MessageContent::SystemNotification(note) = content {
+                    if let Some(val) = note
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("compacting"))
+                        .and_then(serde_json::Value::as_bool)
+                    {
+                        markers.push(val);
+                    }
+                }
+            }
+        }
+    }
+    markers
+}
+
+#[tokio::test]
+#[serial_test::parallel(rolling_env)]
+async fn rolling_compacting_notifications_paired_on_success_error_cancel_and_skip() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let services = isolated_services(&temp_dir);
+
+    let make_over_budget_messages = || {
+        let mut msgs = vec![
+            build_long_message(rmcp::model::Role::User, "p1", 1500),
+            build_long_message(rmcp::model::Role::Assistant, "r1", 1500),
+            build_long_message(rmcp::model::Role::User, "p2", 1500),
+            build_long_message(rmcp::model::Role::Assistant, "r2", 1500),
+        ];
+        msgs[3].metadata.usage = Some(Box::new(MessageUsage {
+            input_tokens: Some(24_000),
+            output_tokens: Some(1_000),
+            total_tokens: Some(25_000),
+            ..Default::default()
+        }));
+        msgs
+    };
+
+    // 1. In-band fold success emits [true, false].
+    let s1 = setup_test_session(
+        &services,
+        &temp_dir,
+        "compacting-inband-ok",
+        make_over_budget_messages(),
+        Some(Usage::new(Some(24_000), Some(1_000), Some(25_000))),
+    )
+    .await?;
+    let mut ext1 = s1.extension_data.clone();
+    rolling::write_settings(
+        &mut ext1,
+        Some(RollingMemorySettings {
+            budget_tokens: 12_000,
+            tail_tokens: 3_000,
+        }),
+    );
+    services
+        .session_manager
+        .update(&s1.id)
+        .extension_data(ext1)
+        .apply()
+        .await?;
+    let p1 = Arc::new(MockRollingProvider::new());
+    services
+        .update_provider(p1.clone(), ModelConfig::new("mock-model"), &s1.id)
+        .await?;
+    let mut ev1 = Vec::new();
+    let st1 = services
+        .reply(
+            Message::user().with_text("trigger inband ok"),
+            SessionConfig {
+                id: s1.id.clone(),
+                schedule_id: None,
+                max_turns: None,
+            },
+            None,
+        )
+        .await?;
+    tokio::pin!(st1);
+    while let Some(ev) = st1.next().await {
+        ev1.push(ev?);
+    }
+    assert!(p1.captured_requests()[0].is_in_band_memory);
+    assert_eq!(compacting_markers(&ev1), vec![true, false]);
+
+    // 2. Follow-up turn under budget emits no compacting markers.
+    let mut ev1_next = Vec::new();
+    let st1_next = services
+        .reply(
+            Message::user().with_text("under budget now"),
+            SessionConfig {
+                id: s1.id.clone(),
+                schedule_id: None,
+                max_turns: None,
+            },
+            None,
+        )
+        .await?;
+    tokio::pin!(st1_next);
+    while let Some(ev) = st1_next.next().await {
+        ev1_next.push(ev?);
+    }
+    assert!(compacting_markers(&ev1_next).is_empty());
+
+    // 3. Fold failure/skip emits [true, false].
+    let s2 = setup_test_session(
+        &services,
+        &temp_dir,
+        "compacting-error",
+        make_over_budget_messages(),
+        Some(Usage::new(Some(24_000), Some(1_000), Some(25_000))),
+    )
+    .await?;
+    let mut ext2 = s2.extension_data.clone();
+    rolling::write_settings(
+        &mut ext2,
+        Some(RollingMemorySettings {
+            budget_tokens: 12_000,
+            tail_tokens: 3_000,
+        }),
+    );
+    services
+        .session_manager
+        .update(&s2.id)
+        .extension_data(ext2)
+        .apply()
+        .await?;
+    let p2 = Arc::new(MockRollingProvider::new());
+    p2.queue_memory_response(Err(ProviderError::RequestFailed(
+        "synthetic fold failure".to_string(),
+    )));
+    services
+        .update_provider(p2.clone(), ModelConfig::new("mock-model"), &s2.id)
+        .await?;
+    let mut ev2 = Vec::new();
+    let st2 = services
+        .reply(
+            Message::user().with_text("trigger fold error"),
+            SessionConfig {
+                id: s2.id.clone(),
+                schedule_id: None,
+                max_turns: None,
+            },
+            None,
+        )
+        .await?;
+    tokio::pin!(st2);
+    while let Some(ev) = st2.next().await {
+        ev2.push(ev?);
+    }
+    assert_eq!(compacting_markers(&ev2), vec![true, false]);
+
+    // 4. Cancel during in-band fold emits [true, false].
+    let s3 = setup_test_session(
+        &services,
+        &temp_dir,
+        "compacting-cancel",
+        make_over_budget_messages(),
+        Some(Usage::new(Some(24_000), Some(1_000), Some(25_000))),
+    )
+    .await?;
+    let mut ext3 = s3.extension_data.clone();
+    rolling::write_settings(
+        &mut ext3,
+        Some(RollingMemorySettings {
+            budget_tokens: 12_000,
+            tail_tokens: 3_000,
+        }),
+    );
+    services
+        .session_manager
+        .update(&s3.id)
+        .extension_data(ext3)
+        .apply()
+        .await?;
+    let p3 = Arc::new(MockRollingProvider::new());
+    p3.block_memory_call
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    services
+        .update_provider(p3.clone(), ModelConfig::new("mock-model"), &s3.id)
+        .await?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let st3 = services
+        .reply(
+            Message::user().with_text("trigger cancel"),
+            SessionConfig {
+                id: s3.id.clone(),
+                schedule_id: None,
+                max_turns: None,
+            },
+            Some(cancel.clone()),
+        )
+        .await?;
+    tokio::pin!(st3);
+    let mut ev3 = Vec::new();
+    let cancel_clone = cancel.clone();
+    let notifier = p3.memory_call_entered.clone();
+    let cancel_task = tokio::spawn(async move {
+        notifier.notified().await;
+        cancel_clone.cancel();
+    });
+    while let Some(ev) = st3.next().await {
+        ev3.push(ev?);
+    }
+    cancel_task.await?;
+    assert_eq!(compacting_markers(&ev3), vec![true, false]);
+
+    Ok(())
+}

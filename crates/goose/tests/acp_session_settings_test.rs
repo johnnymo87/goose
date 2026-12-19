@@ -705,3 +705,212 @@ fn test_session_settings_without_recipe_does_not_rerender_stored_recipe() {
         assert_eq!(after.instructions, injected.instructions);
     });
 }
+
+#[test]
+fn test_rolling_memory_emits_acp_compacting_session_info_updates() {
+    run_test(async move {
+        let temp_data = tempfile::tempdir().unwrap();
+        let openai = OpenAiFixture::new(
+            vec![
+                ("memory".to_string(), TEXT_TURN_1),
+                ("trigger rolling fold".to_string(), TEXT_TURN_2),
+            ],
+            Arc::new(IgnoreSessionId),
+        )
+        .await;
+        let mut conn = connect(temp_data.path(), openai).await;
+        let SessionData { mut session, .. } = conn.new_session().await.unwrap();
+        let session_id = session.session_id().0.to_string();
+
+        // Seed history over the rolling_memory budget so the next prompt triggers a fold.
+        let session_manager = SessionManager::new(temp_data.path().to_path_buf());
+        let filler = "rolling memory context word ".repeat(1500);
+        let mut msgs = vec![
+            goose::conversation::message::Message::user()
+                .with_text(format!("p1 {filler}"))
+                .with_generated_id(),
+            goose::conversation::message::Message::assistant()
+                .with_text(format!("r1 {filler}"))
+                .with_generated_id(),
+            goose::conversation::message::Message::user()
+                .with_text(format!("p2 {filler}"))
+                .with_generated_id(),
+            goose::conversation::message::Message::assistant()
+                .with_text(format!("r2 {filler}"))
+                .with_generated_id(),
+        ];
+        msgs[3].metadata.usage = Some(Box::new(goose::conversation::message::MessageUsage {
+            input_tokens: Some(24_000),
+            output_tokens: Some(1_000),
+            total_tokens: Some(25_000),
+            ..Default::default()
+        }));
+        session_manager
+            .replace_conversation(
+                &session_id,
+                &goose::conversation::Conversation::new_unvalidated(msgs),
+            )
+            .await
+            .unwrap();
+        let usage = goose::providers::base::Usage::new(Some(24_000), Some(1_000), Some(25_000));
+        session_manager
+            .update(&session_id)
+            .usage(usage)
+            .accumulated_usage(usage)
+            .apply()
+            .await
+            .unwrap();
+
+        send_custom(
+            conn.cx(),
+            SETTINGS_SET,
+            serde_json::json!({
+                "sessionId": session_id,
+                "rollingMemory": { "budgetTokens": 12_000, "tailTokens": 3_000 }
+            }),
+        )
+        .await
+        .unwrap();
+
+        session
+            .prompt("trigger rolling fold", PermissionDecision::AllowOnce)
+            .await
+            .unwrap();
+
+        let updates = session.session_updates();
+        let mut compacting_events: Vec<(usize, bool)> = Vec::new();
+        let mut run_start_idx = None;
+        let mut run_end_idx = None;
+        let mut first_agent_text_idx = None;
+
+        for (idx, update) in updates.iter().enumerate() {
+            match update {
+                SessionUpdate::SessionInfoUpdate(info) => {
+                    let goose = info
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("goose"))
+                        .and_then(|v| v.as_object());
+                    if let Some(goose) = goose {
+                        if let Some(c) = goose.get("compacting").and_then(|v| v.as_bool()) {
+                            assert!(
+                                goose.get("activeRunId").is_none(),
+                                "compacting update must not carry activeRunId"
+                            );
+                            compacting_events.push((idx, c));
+                        }
+                        if let Some(active) = goose.get("activeRunId") {
+                            if active.is_string() && run_start_idx.is_none() {
+                                run_start_idx = Some(idx);
+                            } else if active.is_null() {
+                                run_end_idx = Some(idx);
+                            }
+                        }
+                    }
+                }
+                SessionUpdate::AgentMessageChunk(_) if first_agent_text_idx.is_none() => {
+                    first_agent_text_idx = Some(idx);
+                }
+                _ => {}
+            }
+        }
+
+        let states: Vec<bool> = compacting_events.iter().map(|(_, c)| *c).collect();
+        assert_eq!(
+            states,
+            vec![true, false],
+            "expected compacting true then false; updates={updates:?}"
+        );
+        let start_idx = compacting_events[0].0;
+        let end_idx = compacting_events[1].0;
+        assert!(run_start_idx.unwrap() < start_idx);
+        assert!(start_idx < end_idx);
+        assert!(end_idx < first_agent_text_idx.unwrap());
+        assert!(end_idx < run_end_idx.unwrap());
+
+        // Error path: a failing fold still emits [true, false] before the main reply.
+        let temp_data_err = tempfile::tempdir().unwrap();
+        let openai_err = OpenAiFixture::new(
+            vec![
+                (
+                    "memory".to_string(),
+                    "status:400 {\"error\":{\"message\":\"synthetic fold error\"}}",
+                ),
+                ("trigger failing fold".to_string(), TEXT_TURN_2),
+            ],
+            Arc::new(IgnoreSessionId),
+        )
+        .await;
+        let mut conn_err = connect(temp_data_err.path(), openai_err).await;
+        let SessionData { mut session, .. } = conn_err.new_session().await.unwrap();
+        let sid_err = session.session_id().0.to_string();
+        let sm_err = SessionManager::new(temp_data_err.path().to_path_buf());
+        let mut err_msgs = vec![
+            goose::conversation::message::Message::user()
+                .with_text(format!("p1 {filler}"))
+                .with_generated_id(),
+            goose::conversation::message::Message::assistant()
+                .with_text(format!("r1 {filler}"))
+                .with_generated_id(),
+            goose::conversation::message::Message::user()
+                .with_text(format!("p2 {filler}"))
+                .with_generated_id(),
+            goose::conversation::message::Message::assistant()
+                .with_text(format!("r2 {filler}"))
+                .with_generated_id(),
+        ];
+        err_msgs[3].metadata.usage = Some(Box::new(goose::conversation::message::MessageUsage {
+            input_tokens: Some(24_000),
+            output_tokens: Some(1_000),
+            total_tokens: Some(25_000),
+            ..Default::default()
+        }));
+        sm_err
+            .replace_conversation(
+                &sid_err,
+                &goose::conversation::Conversation::new_unvalidated(err_msgs),
+            )
+            .await
+            .unwrap();
+        sm_err
+            .update(&sid_err)
+            .usage(usage)
+            .accumulated_usage(usage)
+            .apply()
+            .await
+            .unwrap();
+        send_custom(
+            conn_err.cx(),
+            SETTINGS_SET,
+            serde_json::json!({
+                "sessionId": sid_err,
+                "rollingMemory": { "budgetTokens": 12_000, "tailTokens": 3_000 }
+            }),
+        )
+        .await
+        .unwrap();
+        session
+            .prompt("trigger failing fold", PermissionDecision::AllowOnce)
+            .await
+            .unwrap();
+
+        let err_updates = session.session_updates();
+        let err_states: Vec<bool> = err_updates
+            .iter()
+            .filter_map(|u| match u {
+                SessionUpdate::SessionInfoUpdate(info) => info
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("goose"))
+                    .and_then(|g| g.get("compacting"))
+                    .and_then(|v| v.as_bool()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            err_states,
+            vec![true, false],
+            "expected compacting true then false on fold error; updates={err_updates:?}"
+        );
+    });
+}

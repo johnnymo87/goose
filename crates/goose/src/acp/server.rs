@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: session/prompt turn_failed errors carry data.kind and data.message; register session_settings (settings/set) and honour session/prompt _meta.goose.maxTurns; session/prompt _meta.goose.messageId sets the stored user message id; advertise truncateFromMessage and conversationTrash; reaching max turns ends the prompt with stopReason max_turn_requests.
+// Modified by Jonathan Mohrbacher, 2026: session/prompt turn_failed errors carry data.kind and data.message; register session_settings (settings/set) and honour session/prompt _meta.goose.maxTurns; session/prompt _meta.goose.messageId sets the stored user message id; advertise truncateFromMessage and conversationTrash; reaching max turns ends the prompt with stopReason max_turn_requests; emit _meta.goose.compacting session_info_update for rolling_memory folds.
 use crate::acp::custom_notifications::*;
 use crate::acp::custom_requests::*;
 pub(super) use crate::acp::response_builder::{
@@ -104,6 +104,7 @@ pub use agent_requests::agent_request_schemas;
 mod agent_mentions;
 use crate::agents::{ActiveRunRegistry, StartRunError};
 mod apps;
+mod compacting_status;
 mod config;
 mod context_report;
 mod custom_dispatch;
@@ -2115,6 +2116,7 @@ impl AcpConnection {
         let mut chain_tracker = ToolChainTracker::default();
         let mut last_message_was_error = false;
         let mut context_limit = None;
+        let mut compacting = compacting_status::CompactingGuard::new(cx, acp_session_id);
         let target = SessionTarget {
             session_id: session_id.to_string(),
             cancel_token: Some(cancel_token.clone()),
@@ -2138,6 +2140,9 @@ impl AcpConnection {
                     populate_output_token_limit_content(&mut message, limit);
                     last_message_was_error = message.error_kind().is_some();
                     for content_item in &message.content {
+                        if let MessageContent::SystemNotification(notification) = content_item {
+                            compacting.observe_notification(notification)?;
+                        }
                         if let MessageContent::ToolRequest(tool_request) = content_item {
                             tool_requests.insert(tool_request.id.clone(), tool_request.clone());
                         }
@@ -2241,6 +2246,8 @@ impl AcpConnection {
                 }
             }
         }
+
+        compacting.finish()?;
 
         let was_cancelled = cancel_token.is_cancelled();
         let mut max_turns_reached = false;
