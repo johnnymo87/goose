@@ -376,7 +376,9 @@ jobs:
             "formats::google::tests::test_uses_thinking_level_inverted_legacy_and_named_models" \
             "model::tests::with_canonical_limits::test_gemini_helium_canonical_limits" \
             "model::tests::is_reasoning_model::test_gemini_reasoning_model_name_inversion" \
-            "canonical::registry::tests::merge_missing_from_preserves_bundled_rows_and_prefers_remote"
+            "canonical::registry::tests::merge_missing_from_preserves_bundled_rows_and_prefers_remote" \
+            "canonical::tests::claude_opus_and_sonnet_5_6_resolve_across_providers" \
+            "canonical::tests::claude_opus_and_sonnet_5_6_model_config_and_context_limits"
 
           run_exact_tests --release -p goose-cli --lib -- \
             "session::builder::tests::resume_keeps_saved_cache_ttl_when_config_absent"
