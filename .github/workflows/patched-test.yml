@@ -88,7 +88,11 @@ jobs:
             "agents::platform_extensions::summon::tests::test_resolve_model_config_recipe_without_thinking_effort_inherits_parent" \
             "agents::platform_extensions::summon::tests::test_recipe_yaml_thinking_effort_parsing" \
             "providers::formats::gcpvertexai::tests::claude_adaptive_thinking_requests_summarized_display" \
+            "providers::formats::gcpvertexai::tests::claude_5_6_sets_block_binding_and_older_claude_omits_it" \
+            "providers::formats::gcpvertexai::tests::claude_rewrite_strips_thinking_history_when_requested" \
             "providers::formats::gcpvertexai::tests::test_gemini_known_location_inverted_legacy_and_named_models" \
+            "providers::gcpvertexai::tests::test_vertex_claude_sends_single_merged_thinking_binding_beta_header" \
+            "providers::gcpvertexai::tests::test_vertex_claude_rewrite_retries_once_stripping_thinking_on_binding_400" \
             "agents::reply_parts::tests::toolshim_provider_stream_coalesces_streamed_thinking" \
             "agents::reply_parts::tests::thinking_deltas_before_transient_error_retries_and_succeeds" \
             "agents::reply_parts::tests::signed_thinking_close_before_transient_error_does_not_retry" \
