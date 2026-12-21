@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: GCP_VERTEX_HOST overrides the request host; GCP_VERTEX_GEMINI_HOST overrides it for Gemini models; GCP_VERTEX_SESSION_HEADER names the session id header(s); GCP_VERTEX_PARENT_SESSION_HEADER carries a subagent's parent session.
+// Modified by Jonathan Mohrbacher, 2026: GCP_VERTEX_HOST overrides the request host; GCP_VERTEX_GEMINI_HOST overrides it for Gemini models; GCP_VERTEX_SESSION_HEADER names the session id header(s); GCP_VERTEX_PARENT_SESSION_HEADER carries a subagent's parent session; merge a single anthropic-beta header with thinking-binding-controls-2026-08-01 when block_binding is set, skip location fallback on thinking signature errors, and retry once stripping thinking history on thinking signature/binding 400s.
 use std::io;
 use std::time::Duration;
 
@@ -24,13 +24,17 @@ use crate::providers::base::{
 use oi_kit_providers::model::ModelConfig;
 
 use crate::providers::formats::gcpvertexai::{
-    create_request, response_to_streaming_message, GcpLocation, ModelProvider, RequestContext,
-    DEFAULT_MODEL, KNOWN_MODELS,
+    create_request, create_request_with_strip_thinking, response_to_streaming_message, GcpLocation,
+    ModelProvider, RequestContext, DEFAULT_MODEL, KNOWN_MODELS,
 };
 use crate::providers::gcpauth::GcpAuth;
 use crate::providers::openai_compatible::{map_http_error_to_provider_error, sanitize_url};
 use crate::providers::retry::RetryConfig;
 use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::formats::anthropic::{
+    block_binding_behavior, is_thinking_signature_error, PrefixMismatchBehavior,
+    THINKING_BINDING_CONTROLS_BETA,
+};
 use oi_kit_providers::http_status::{extract_retry_after, read_error_body};
 use oi_kit_providers::request_log::{start_log, LoggerHandleExt};
 use rmcp::model::Tool;
@@ -81,6 +85,33 @@ fn map_429_retry(
         },
         sleep_for,
     )
+}
+
+/// Google-managed Vertex AI reads only a single `anthropic-beta` header and ignores any others,
+/// so merge caller-supplied entries with `thinking-binding-controls-2026-08-01` when needed.
+fn vertex_anthropic_beta_header(model: &ModelConfig, payload: &Value) -> Option<String> {
+    let mut features: Vec<String> = model
+        .request_headers
+        .as_ref()
+        .map(|headers| {
+            headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("anthropic-beta"))
+                .flat_map(|(_, value)| value.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if block_binding_behavior(payload).is_some()
+        && !features.iter().any(|f| f == THINKING_BINDING_CONTROLS_BETA)
+    {
+        features.push(THINKING_BINDING_CONTROLS_BETA.to_string());
+    }
+
+    (!features.is_empty()).then(|| features.join(","))
 }
 
 /// Picks the host for one request: GCP_VERTEX_GEMINI_HOST for Google-published models when
@@ -443,8 +474,15 @@ impl GcpVertexAIProvider {
 
             if let Some(headers) = &model.request_headers {
                 for (key, value) in headers {
+                    if key.eq_ignore_ascii_case("anthropic-beta") {
+                        continue;
+                    }
                     request = request.header(key, value);
                 }
+            }
+
+            if let Some(beta) = vertex_anthropic_beta_header(model, payload) {
+                request = request.header("anthropic-beta", beta);
             }
 
             let request = (self.request_builder)(request)
@@ -550,7 +588,7 @@ impl GcpVertexAIProvider {
         }
 
         match &result {
-            Err(ProviderError::RequestFailed(msg)) => {
+            Err(ProviderError::RequestFailed(msg)) if !is_thinking_signature_error(msg) => {
                 let model_name = context.model.to_string();
                 let configured_location = &self.location;
                 let known_location = context.model.known_location().to_string();
@@ -762,12 +800,38 @@ impl Provider for GcpVertexAIProvider {
 
         let mut log = start_log(model_config, &request)?;
 
-        let response = self
-            .post_stream(model_config, &request, &context)
-            .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
-            })?;
+        let response = match self.post_stream(model_config, &request, &context).await {
+            Err(ProviderError::RequestFailed(message))
+                if matches!(context.provider(), ModelProvider::Anthropic)
+                    && is_thinking_signature_error(&message)
+                    && block_binding_behavior(&request)
+                        != Some(PrefixMismatchBehavior::Error) =>
+            {
+                tracing::warn!(
+                    error = %message,
+                    "Vertex rejected replayed thinking blocks; retrying once with thinking history stripped. \
+                     The rejected blocks stay in the session, so later requests may repeat this retry"
+                );
+                let _ = log.error(&message);
+                let (mut retry_request, _) = create_request_with_strip_thinking(
+                    model_config,
+                    system,
+                    messages,
+                    tools,
+                    true,
+                )?;
+                if let Some(obj) = retry_request.as_object_mut() {
+                    obj.insert("stream".to_string(), Value::Bool(true));
+                }
+                log = start_log(model_config, &retry_request)?;
+                self.post_stream(model_config, &retry_request, &context)
+                    .await
+            }
+            other => other,
+        }
+        .inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
 
         let stream = response.bytes_stream().map_err(io::Error::other);
 
@@ -1327,5 +1391,260 @@ mod tests {
         )
         .is_some());
         assert_eq!(metadata.config_keys.len(), 6);
+    }
+
+    async fn mock_vertex_provider(
+        vertex_uri: String,
+        location: &str,
+    ) -> (
+        GcpVertexAIProvider,
+        tempfile::TempDir,
+        MockServer,
+        MockServer,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let credential_path = directory.path().join(if cfg!(windows) {
+            "gcloud/application_default_credentials.json"
+        } else {
+            ".config/gcloud/application_default_credentials.json"
+        });
+        tokio::fs::create_dir_all(credential_path.parent().unwrap())
+            .await
+            .unwrap();
+        let tokens = MockServer::start().await;
+        let metadata = MockServer::start().await;
+        let credentials = serde_json::json!({
+            "type": "authorized_user",
+            "client_id": "test-client",
+            "client_secret": "test-secret",
+            "refresh_token": "test-refresh",
+            "token_uri": tokens.uri(),
+        })
+        .to_string();
+        tokio::fs::write(&credential_path, credentials)
+            .await
+            .unwrap();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "test-token",
+                "expires_in": 3600,
+            })))
+            .mount(&tokens)
+            .await;
+        let auth = GcpAuth::new_impl(
+            &RealFilesystemOps,
+            &CredentialEnvironment {
+                home: directory.path().to_string_lossy().into_owned(),
+            },
+            &metadata.uri(),
+        )
+        .await
+        .unwrap();
+        let provider = GcpVertexAIProvider {
+            client: Client::new(),
+            auth,
+            host: vertex_uri,
+            host_overridden: true,
+            gemini_host: None,
+            project_id: "test-project".into(),
+            location: location.into(),
+            retry_config: RetryConfig::default(),
+            name: GCP_VERTEX_AI_PROVIDER_NAME.into(),
+            request_builder: std::sync::Arc::new(Ok),
+        };
+        (provider, directory, tokens, metadata)
+    }
+
+    fn anthropic_sse_ok_body() -> String {
+        concat!(
+            r#"data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}"#,
+            "\n",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            "\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+            "\n",
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            "\n",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+            "\n",
+            r#"data: {"type":"message_stop"}"#,
+            "\n",
+        )
+        .to_string()
+    }
+
+    fn has_thinking_block_in_messages(body: &Value) -> bool {
+        body.get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get("content").and_then(Value::as_array))
+            .flatten()
+            .any(|block| {
+                matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+            })
+    }
+
+    #[tokio::test]
+    async fn test_vertex_claude_sends_single_merged_thinking_binding_beta_header() {
+        let vertex = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(anthropic_sse_ok_body())
+                    .append_header("content-type", "text/event-stream"),
+            )
+            .expect(2)
+            .mount(&vertex)
+            .await;
+
+        let (provider, _dir, _tokens, _meta) = mock_vertex_provider(vertex.uri(), "us-east5").await;
+        let messages = vec![Message::user().with_text("Hello")];
+
+        let mut opus_5_6 = ModelConfig::new("claude-opus-5-6");
+        opus_5_6.reasoning = Some(true);
+        opus_5_6.request_headers = Some(std::collections::HashMap::from([(
+            "Anthropic-Beta".to_string(),
+            "context-1m-2025-08-07".to_string(),
+        )]));
+
+        let mut stream = provider
+            .stream(&opus_5_6, "system", &messages, &[])
+            .await
+            .unwrap();
+        while stream.next().await.transpose().unwrap().is_some() {}
+
+        let mut opus_4_6 = ModelConfig::new("claude-opus-4-6");
+        opus_4_6.reasoning = Some(true);
+
+        let mut stream = provider
+            .stream(&opus_4_6, "system", &messages, &[])
+            .await
+            .unwrap();
+        while stream.next().await.transpose().unwrap().is_some() {}
+
+        let requests = vertex.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+
+        let beta_headers: Vec<&str> = requests[0]
+            .headers
+            .get_all("anthropic-beta")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            beta_headers,
+            vec!["context-1m-2025-08-07,thinking-binding-controls-2026-08-01"]
+        );
+        let body_5_6: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body_5_6.pointer("/thinking/block_binding/prefix_mismatch_behavior"),
+            Some(&serde_json::json!("drop_block"))
+        );
+
+        assert_eq!(
+            requests[1].headers.get_all("anthropic-beta").iter().count(),
+            0
+        );
+        let body_4_6: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(body_4_6.pointer("/thinking/block_binding").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_vertex_claude_rewrite_retries_once_stripping_thinking_on_binding_400() {
+        use crate::conversation::message::MessageContent;
+
+        const BINDING_ERROR: &str = r#"{"error":{"code":400,"message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\".","status":"INVALID_ARGUMENT"}}"#;
+
+        let vertex = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(|req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                has_thinking_block_in_messages(&body)
+            })
+            .respond_with(ResponseTemplate::new(400).set_body_string(BINDING_ERROR))
+            .expect(2)
+            .mount(&vertex)
+            .await;
+        Mock::given(method("POST"))
+            .and(|req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                !has_thinking_block_in_messages(&body)
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(anthropic_sse_ok_body())
+                    .append_header("content-type", "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&vertex)
+            .await;
+
+        // Use "global" to verify location fallback is skipped on thinking signature errors.
+        let (provider, _dir, _tokens, _meta) = mock_vertex_provider(vertex.uri(), "global").await;
+        let messages = vec![
+            Message::user().with_text("Hello"),
+            Message::assistant()
+                .with_content(MessageContent::thinking("prior reasoning", "sig-bound-1"))
+                .with_text("Hi there"),
+            Message::user().with_text("Now use the new tool"),
+        ];
+        let tool = Tool::new(
+            "mcp_enabled_tool",
+            "Added mid-session",
+            rmcp::object!({"type": "object", "properties": {}}),
+        );
+
+        let mut drop_block_config = ModelConfig::new("claude-opus-5-6");
+        drop_block_config.reasoning = Some(true);
+
+        let mut stream = provider
+            .stream(
+                &drop_block_config,
+                "changed system",
+                &messages,
+                std::slice::from_ref(&tool),
+            )
+            .await
+            .expect("binding 400 should retry once with thinking history stripped");
+        while stream.next().await.transpose().unwrap().is_some() {}
+
+        let requests_after_retry = vertex.received_requests().await.unwrap();
+        assert_eq!(requests_after_retry.len(), 2);
+        let first_body: Value = serde_json::from_slice(&requests_after_retry[0].body).unwrap();
+        let second_body: Value = serde_json::from_slice(&requests_after_retry[1].body).unwrap();
+        assert!(has_thinking_block_in_messages(&first_body));
+        assert!(!has_thinking_block_in_messages(&second_body));
+        assert!(requests_after_retry[0]
+            .url
+            .path()
+            .contains("/locations/global/"));
+        assert!(requests_after_retry[1]
+            .url
+            .path()
+            .contains("/locations/global/"));
+
+        let mut error_mode_config = ModelConfig::new("claude-opus-5-6");
+        error_mode_config.reasoning = Some(true);
+        error_mode_config.request_params = Some(std::collections::HashMap::from([(
+            "prefix_mismatch_behavior".to_string(),
+            serde_json::json!("error"),
+        )]));
+
+        let err = match provider
+            .stream(&error_mode_config, "changed system", &messages, &[tool])
+            .await
+        {
+            Ok(_) => panic!("prefix_mismatch_behavior: error must not retry"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, ProviderError::RequestFailed(ref msg) if is_thinking_signature_error(msg)),
+            "expected thinking signature error, got {err:?}"
+        );
+        assert_eq!(vertex.received_requests().await.unwrap().len(), 3);
     }
 }

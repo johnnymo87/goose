@@ -1,9 +1,9 @@
-// Modified by Jonathan Mohrbacher, 2026: test summarized thinking on Vertex Claude path; invert GcpVertexAIModel::known_location() so only legacy gemini-1*/gemini-2* map to Iowa and newer/named Gemini models map to Global.
+// Modified by Jonathan Mohrbacher, 2026: test summarized thinking on Vertex Claude path; invert GcpVertexAIModel::known_location() so only legacy gemini-1*/gemini-2* map to Iowa and newer/named Gemini models map to Global; enable thinking block_binding drop_block for Claude 5.1+ and add strip_thinking_history request helper.
 use super::{anthropic, google};
 use crate::conversation::message::Message;
 use anyhow::{Context, Result};
 use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
-use oi_kit_providers::formats::anthropic::AnthropicFormatOptions;
+use oi_kit_providers::formats::anthropic::{AnthropicFormatOptions, PrefixMismatchBehavior};
 use oi_kit_providers::model::ModelConfig;
 use rmcp::model::Tool;
 use serde_json::Value;
@@ -201,6 +201,39 @@ impl ModelProvider {
     }
 }
 
+/// Returns whether a Vertex AI model supports preserved-thinking `block_binding`
+/// controls (Claude 5.1+ and 6+).
+pub(crate) fn supports_thinking_block_binding(model_name: &str) -> bool {
+    let normalized = model_name.to_lowercase();
+    let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let base = base.split('@').next().unwrap_or(base);
+    let Some(rest) = base.strip_prefix("claude-") else {
+        return false;
+    };
+    let Some((family, version)) = rest.split_once('-') else {
+        return false;
+    };
+    if !matches!(family, "opus" | "sonnet" | "haiku" | "fable" | "mythos") {
+        return false;
+    }
+    let mut parts = version.split(['-', '.']);
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    if major > 5 {
+        return true;
+    }
+    if major == 5 {
+        let minor = parts
+            .next()
+            .filter(|s| s.len() <= 2)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        return minor >= 1;
+    }
+    false
+}
+
 /// Creates an Anthropic-specific Vertex AI request payload.
 ///
 /// # Arguments
@@ -211,20 +244,31 @@ impl ModelProvider {
 ///
 /// # Returns
 /// * `Result<Value>` - JSON request payload for Anthropic API
+#[cfg(test)]
 fn create_anthropic_request(
     model_config: &ModelConfig,
     system: &str,
     messages: &[Message],
     tools: &[Tool],
 ) -> Result<Value> {
-    let mut request = anthropic::create_request(
-        "anthropic",
-        model_config,
-        system,
-        messages,
-        tools,
-        AnthropicFormatOptions::default(),
-    )?;
+    create_anthropic_request_with_options(model_config, system, messages, tools, false)
+}
+
+fn create_anthropic_request_with_options(
+    model_config: &ModelConfig,
+    system: &str,
+    messages: &[Message],
+    tools: &[Tool],
+    strip_thinking_history: bool,
+) -> Result<Value> {
+    let options = AnthropicFormatOptions {
+        prefix_mismatch_behavior: supports_thinking_block_binding(&model_config.model_name)
+            .then_some(PrefixMismatchBehavior::DropBlock),
+        strip_thinking_history,
+        ..AnthropicFormatOptions::default()
+    };
+    let mut request =
+        anthropic::create_request("anthropic", model_config, system, messages, tools, options)?;
 
     let obj = request
         .as_object_mut()
@@ -276,12 +320,26 @@ pub fn create_request(
     messages: &[Message],
     tools: &[Tool],
 ) -> Result<(Value, RequestContext)> {
+    create_request_with_strip_thinking(model_config, system, messages, tools, false)
+}
+
+pub fn create_request_with_strip_thinking(
+    model_config: &ModelConfig,
+    system: &str,
+    messages: &[Message],
+    tools: &[Tool],
+    strip_thinking_history: bool,
+) -> Result<(Value, RequestContext)> {
     let context = RequestContext::new(&model_config.model_name)?;
 
     let request = match &context.model {
-        GcpVertexAIModel::Claude(_) => {
-            create_anthropic_request(model_config, system, messages, tools)?
-        }
+        GcpVertexAIModel::Claude(_) => create_anthropic_request_with_options(
+            model_config,
+            system,
+            messages,
+            tools,
+            strip_thinking_history,
+        )?,
         GcpVertexAIModel::Gemini(_) => {
             create_google_request(model_config, system, messages, tools)?
         }
@@ -432,9 +490,204 @@ mod tests {
 
         assert_eq!(
             request["thinking"],
-            serde_json::json!({"type": "adaptive", "display": "summarized"})
+            serde_json::json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+            })
         );
         assert_eq!(request["output_config"]["effort"], "high");
+        Ok(())
+    }
+
+    #[test]
+    fn claude_5_6_sets_block_binding_and_older_claude_omits_it() -> Result<()> {
+        let messages = vec![Message::user().with_text("Hello")];
+
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "claude-haiku-5-5",
+            "claude-fable-5-1",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2",
+            "claude-opus-6",
+            "publishers/anthropic/models/claude-opus-5-6@20261201",
+            "CLAUDE-SONNET-5.6",
+        ] {
+            assert!(
+                supports_thinking_block_binding(model),
+                "expected {model} to support thinking block binding"
+            );
+        }
+
+        for model in [
+            "claude-opus-4-6",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-fable-5",
+            "claude-opus-5@20260101",
+            "claude-opus-5-20260101",
+            "claude-future-version",
+            "gemini-3.8-flash",
+        ] {
+            assert!(
+                !supports_thinking_block_binding(model),
+                "expected {model} not to support thinking block binding"
+            );
+        }
+
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "claude-haiku-5-5",
+        ] {
+            let mut config = ModelConfig::new(model);
+            config.reasoning = Some(true);
+            config.request_params = Some(std::collections::HashMap::from([(
+                "thinking_effort".to_string(),
+                serde_json::json!("high"),
+            )]));
+            let request = create_anthropic_request(&config, "system", &messages, &[])?;
+            assert_eq!(
+                request.pointer("/thinking/block_binding/prefix_mismatch_behavior"),
+                Some(&serde_json::json!("drop_block")),
+                "expected drop_block for {model}, got {}",
+                request["thinking"]
+            );
+        }
+
+        for model in [
+            "claude-opus-4-6",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-sonnet-5",
+        ] {
+            let mut config = ModelConfig::new(model);
+            config.reasoning = Some(true);
+            config.request_params = Some(std::collections::HashMap::from([(
+                "thinking_effort".to_string(),
+                serde_json::json!("high"),
+            )]));
+            let request = create_anthropic_request(&config, "system", &messages, &[])?;
+            assert!(
+                request.pointer("/thinking/block_binding").is_none(),
+                "expected block_binding omitted for {model}, got {}",
+                request["thinking"]
+            );
+        }
+
+        let mut off_config = ModelConfig::new("claude-opus-5-6");
+        off_config.reasoning = Some(true);
+        off_config.request_params = Some(std::collections::HashMap::from([(
+            "prefix_mismatch_behavior".to_string(),
+            serde_json::json!("off"),
+        )]));
+        let off_request = create_anthropic_request(&off_config, "system", &messages, &[])?;
+        assert!(off_request.pointer("/thinking/block_binding").is_none());
+
+        let mut error_config = ModelConfig::new("claude-opus-5-6");
+        error_config.reasoning = Some(true);
+        error_config.request_params = Some(std::collections::HashMap::from([(
+            "prefix_mismatch_behavior".to_string(),
+            serde_json::json!("error"),
+        )]));
+        let error_request = create_anthropic_request(&error_config, "system", &messages, &[])?;
+        assert_eq!(
+            error_request.pointer("/thinking/block_binding/prefix_mismatch_behavior"),
+            Some(&serde_json::json!("error"))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn claude_rewrite_strips_thinking_history_when_requested() -> Result<()> {
+        use crate::conversation::message::MessageContent;
+        use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+
+        let mut config = ModelConfig::new("claude-opus-5-6");
+        config.reasoning = Some(true);
+
+        let tool_a = Tool::new(
+            "read_file",
+            "Read a file",
+            rmcp::object!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        );
+        let tool_b = Tool::new(
+            "mcp_enabled_tool",
+            "Added mid-session",
+            rmcp::object!({"type": "object", "properties": {}}),
+        );
+
+        let messages = vec![
+            Message::user().with_text("Check Cargo.toml"),
+            Message::assistant()
+                .with_content(MessageContent::thinking(
+                    "inspect file first",
+                    "sig-bound-1",
+                ))
+                .with_text("Let me read it.")
+                .with_tool_request(
+                    "call_1",
+                    Ok(CallToolRequestParams::new("read_file")
+                        .with_arguments(rmcp::object!({"path": "Cargo.toml"}))),
+                ),
+            Message::user().with_tool_response(
+                "call_1",
+                Ok(CallToolResult::success(vec![ContentBlock::text(
+                    "[package]",
+                )])),
+            ),
+            Message::user().with_text("Now use the new tool"),
+        ];
+
+        let (normal, _) = create_request_with_strip_thinking(
+            &config,
+            "system",
+            &messages,
+            &[tool_a.clone(), tool_b.clone()],
+            false,
+        )?;
+        let normal_assistant_types: Vec<&str> = normal["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b.get("type").and_then(Value::as_str))
+            .collect();
+        assert!(normal_assistant_types.contains(&"thinking"));
+
+        let (stripped, _) = create_request_with_strip_thinking(
+            &config,
+            "system",
+            &messages,
+            &[tool_a, tool_b],
+            true,
+        )?;
+        assert_eq!(
+            stripped["thinking"],
+            serde_json::json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+            })
+        );
+        let assistant_blocks = stripped["messages"][1]["content"].as_array().unwrap();
+        let assistant_types: Vec<&str> = assistant_blocks
+            .iter()
+            .filter_map(|b| b.get("type").and_then(Value::as_str))
+            .collect();
+        assert_eq!(assistant_types, vec!["text", "tool_use"]);
+        assert_eq!(assistant_blocks[0]["text"], "Let me read it.");
+        assert_eq!(assistant_blocks[1]["id"], "call_1");
+        assert_eq!(assistant_blocks[1]["name"], "read_file");
+
+        let tool_result_blocks = stripped["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(tool_result_blocks[0]["type"], "tool_result");
+        assert_eq!(tool_result_blocks[0]["tool_use_id"], "call_1");
         Ok(())
     }
 
