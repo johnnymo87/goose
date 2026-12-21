@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: add tests for claude-opus-5-6 and claude-sonnet-5-6 canonical entries.
 pub mod catalog;
 mod model;
 pub mod models_dev;
@@ -421,6 +422,145 @@ mod tests {
         );
         assert_eq!(canonical.cost.input, Some(4.0));
         assert_eq!(canonical.cost.output, Some(20.0));
+    }
+
+    #[test]
+    fn claude_opus_and_sonnet_5_6_resolve_across_providers() {
+        let expected_efforts = Some(vec![
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "xhigh".to_string(),
+            "max".to_string(),
+        ]);
+
+        let specs = [
+            (
+                "claude-opus-5-6",
+                "claude-opus-5.6",
+                4.0,
+                20.0,
+                0.2,
+                5.0,
+                "Claude Opus 5.6",
+                "claude-opus",
+            ),
+            (
+                "claude-sonnet-5-6",
+                "claude-sonnet-5.6",
+                2.0,
+                10.0,
+                0.1,
+                2.5,
+                "Claude Sonnet 5.6",
+                "claude-sonnet",
+            ),
+        ];
+
+        let registry = CanonicalModelRegistry::bundled().expect("bundled registry is valid");
+
+        for (dashed, dotted, input_cost, output_cost, cache_read, cache_write, name, family) in
+            specs
+        {
+            for (provider, model_id) in [
+                ("anthropic", dotted.to_string()),
+                ("google-vertex", format!("{dotted}@default")),
+                ("google-vertex-anthropic", format!("{dotted}@default")),
+            ] {
+                let row = registry
+                    .get(provider, &model_id)
+                    .unwrap_or_else(|| panic!("missing bundled row {provider}/{model_id}"));
+                assert_eq!(row.id, format!("{provider}/{model_id}"));
+                assert_eq!(row.name, name);
+                assert_eq!(row.family.as_deref(), Some(family));
+                assert_eq!(row.limit.context, 1_000_000);
+                assert_eq!(row.limit.output, Some(128_000));
+                assert_eq!(row.thinking_mode(), Some(ThinkingMode::AlwaysOnAdaptive));
+                assert_eq!(row.temperature, Some(false));
+                assert_eq!(row.reasoning_efforts, expected_efforts);
+                assert_eq!(row.cost.input, Some(input_cost));
+                assert_eq!(row.cost.output, Some(output_cost));
+                assert_eq!(row.cost.cache_read, Some(cache_read));
+                assert_eq!(row.cost.cache_write, Some(cache_write));
+            }
+
+            let dashed_default = format!("{dashed}@default");
+            for (provider, query, expected_id) in [
+                ("anthropic", dashed, format!("anthropic/{dotted}")),
+                ("gcp_vertex_ai", dashed, format!("anthropic/{dotted}")),
+                ("google-vertex", dashed, format!("anthropic/{dotted}")),
+                (
+                    "google-vertex-anthropic",
+                    dashed,
+                    format!("anthropic/{dotted}"),
+                ),
+                (
+                    "google-vertex",
+                    dashed_default.as_str(),
+                    format!("google-vertex/{dotted}@default"),
+                ),
+                (
+                    "google-vertex-anthropic",
+                    dashed_default.as_str(),
+                    format!("google-vertex-anthropic/{dotted}@default"),
+                ),
+            ] {
+                let canonical = maybe_get_canonical_model(provider, query)
+                    .unwrap_or_else(|| panic!("{provider}/{query} should resolve"));
+                assert_eq!(canonical.id, expected_id, "{provider}/{query}");
+                assert_eq!(canonical.limit.context, 1_000_000, "{provider}/{query}");
+                assert_eq!(canonical.limit.output, Some(128_000), "{provider}/{query}");
+                assert_eq!(
+                    canonical.thinking_mode(),
+                    Some(ThinkingMode::AlwaysOnAdaptive),
+                    "{provider}/{query}"
+                );
+                assert_eq!(canonical.temperature, Some(false), "{provider}/{query}");
+                assert_eq!(
+                    canonical.reasoning_efforts, expected_efforts,
+                    "{provider}/{query}"
+                );
+                assert_eq!(canonical.cost.input, Some(input_cost), "{provider}/{query}");
+                assert_eq!(
+                    canonical.cost.output,
+                    Some(output_cost),
+                    "{provider}/{query}"
+                );
+                assert_eq!(
+                    canonical.cost.cache_read,
+                    Some(cache_read),
+                    "{provider}/{query}"
+                );
+                assert_eq!(
+                    canonical.cost.cache_write,
+                    Some(cache_write),
+                    "{provider}/{query}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_opus_and_sonnet_5_6_model_config_and_context_limits() {
+        let _guard = env_lock::lock_env([
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+        ]);
+
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            for provider in ["gcp_vertex_ai", "anthropic"] {
+                let config = crate::model::ModelConfig::new(model).with_canonical_limits(provider);
+                assert_eq!(config.context_limit, None, "{provider}/{model}");
+                assert_eq!(config.max_tokens, Some(128_000), "{provider}/{model}");
+                assert_eq!(config.reasoning, Some(true), "{provider}/{model}");
+                assert_eq!(
+                    crate::context_limit::ContextLimitResolver::new(provider)
+                        .resolve_local(model, None),
+                    1_000_000,
+                    "{provider}/{model}"
+                );
+            }
+        }
     }
 
     #[test]
