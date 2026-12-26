@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: context notices and self-compaction outcomes are not prompts to carry across a compaction.
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
 use oi_kit_provider_types::conversation::{merge_consecutive_messages, Conversation};
 use rmcp::model::Role;
@@ -28,11 +29,20 @@ fn is_prompt(message: &Message) -> bool {
         })
 }
 
+/// goose's context notices and self-compaction outcomes are automatic asides, not
+/// requests to carry forward.
+fn is_automatic_aside(message: &Message) -> bool {
+    [("context_notice", "step"), ("self_compact", "outcome")]
+        .iter()
+        .any(|(operation, key)| message.metadata.operation_note(operation, key).is_some())
+}
+
 pub(super) fn latest_prompt(messages: &[Message]) -> Option<usize> {
     messages.iter().rposition(|message| {
         message.is_agent_visible()
             && !message.is_turn_context()
             && !message.metadata.hide_response
+            && !is_automatic_aside(message)
             && message.role == Role::User
             && is_prompt(message)
     })
@@ -115,6 +125,29 @@ mod tests {
         Message::user()
             .with_text(text)
             .with_metadata(MessageMetadata::agent_only().with_turn_context())
+    }
+
+    #[test]
+    fn latest_prompt_skips_automatic_asides() {
+        let mut notice = Message::user()
+            .with_text("<context-notice>")
+            .with_metadata(MessageMetadata::agent_only());
+        notice
+            .metadata
+            .set_operation_note("context_notice", "step", 0.into());
+        let mut failed = Message::user()
+            .with_text("Self-compaction failed")
+            .with_metadata(MessageMetadata::agent_only());
+        failed
+            .metadata
+            .set_operation_note("self_compact", "outcome", "failed".into());
+        let messages = [
+            Message::user().with_text("the real request"),
+            Message::assistant().with_text("working"),
+            notice,
+            failed,
+        ];
+        assert_eq!(latest_prompt(&messages), Some(0));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// Modified by Jonathan Mohrbacher, 2026: the reported turn budget includes turns taken before a self-compaction.
 //! Ends the turn when the agent has used its autonomous turn budget.
 
 use anyhow::Result;
@@ -29,6 +30,27 @@ fn turn_budget_part(turns_taken: u32, max_turns: u32) -> Option<String> {
     ))
 }
 
+/// A self-compaction starts a new kickoff mid-turn and notes on it the turns already
+/// taken; goose enforces the limit across it, so the reported budget must match.
+fn turns_before_self_compaction(messages: &[Message]) -> u32 {
+    for message in messages.iter().rev() {
+        if let Some(turns) = message
+            .metadata
+            .operation_note("self_compact", "turns_before")
+        {
+            return turns.as_u64().unwrap_or(0) as u32;
+        }
+        if message.role == rmcp::model::Role::User
+            && !message.is_tool_response()
+            && message.is_user_visible()
+            && !message.metadata.steer
+        {
+            return 0;
+        }
+    }
+    0
+}
+
 impl MaxTurnsOperation {
     pub fn new(max_turns: u32) -> Self {
         Self { max_turns }
@@ -47,7 +69,8 @@ where
     }
 
     async fn moim_parts(&self, _session: &S, conversation: &Conversation) -> Result<Vec<String>> {
-        let turns_taken = assistant_turn_count(messages_since_kickoff(conversation)?);
+        let turns_taken = turns_before_self_compaction(conversation.messages())
+            + assistant_turn_count(messages_since_kickoff(conversation)?);
         Ok(turn_budget_part(turns_taken, self.max_turns)
             .into_iter()
             .collect())

@@ -941,6 +941,7 @@ async fn build_test_pipeline(
             compaction_threshold: COMPACTION_THRESHOLD,
             compaction_token_limit: usize::MAX,
             standalone_compaction: false,
+            context_notice_tokens: 0,
             tool_call_cutoff: None,
             auto_effort: None,
             context_relevance: None,

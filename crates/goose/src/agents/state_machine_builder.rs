@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: register self-compaction operation; register RollingMemoryOperation before CompactionOperation; register SessionHistorySearchOperation; register OversizedMessageGuardOperation.
+// Modified by Jonathan Mohrbacher, 2026: register self-compaction operation; register RollingMemoryOperation before CompactionOperation; register SessionHistorySearchOperation; register OversizedMessageGuardOperation; register ContextNoticeOperation last, right before inference.
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -18,16 +18,17 @@ use oi_kit_providers::typesafe::{TypeSafeProvider, TYPESAFE_DEFAULT_HOST};
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::state_machine::{
-    recipe_unsupported_message, CompactionMode, CompactionOperation, ContextRelevanceOperation,
-    DoctorOperation, ExpiredToolsOperation, FinalOutputOperation, GooseEffect, GooseExtensions,
-    GooseFinalOutputSchemaSource, GooseInferenceProvider, GooseInferenceRequestPreparer,
-    GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
-    OversizedMessageGuardOperation, PlatformExtensionOperation, ProjectOperation, RecipeOperation,
-    RetryOperation, RollingMemoryOperation, SelfCompactOperation, SelfCompactTurnLimitOperation,
-    SessionHistorySearchOperation, SkillOperation, SlashCommandOperation, StateMachine,
-    StatusOperation, Step, StopHookOperation, SubagentOperation, SubdirectoryHintOperation,
-    ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral, ToolDeferralOperation,
-    ToolPairCompactionOperation, UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
+    recipe_unsupported_message, CompactionMode, CompactionOperation, ContextNoticeOperation,
+    ContextRelevanceOperation, DoctorOperation, ExpiredToolsOperation, FinalOutputOperation,
+    GooseEffect, GooseExtensions, GooseFinalOutputSchemaSource, GooseInferenceProvider,
+    GooseInferenceRequestPreparer, GooseSkillSource, GooseToolApproval, InferenceRunner,
+    McpPromptOperation, Operation, OversizedMessageGuardOperation, PlatformExtensionOperation,
+    ProjectOperation, RecipeOperation, RetryOperation, RollingMemoryOperation,
+    SelfCompactOperation, SelfCompactTurnLimitOperation, SessionHistorySearchOperation,
+    SkillOperation, SlashCommandOperation, StateMachine, StatusOperation, Step, StopHookOperation,
+    SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation,
+    ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
+    UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
@@ -46,6 +47,7 @@ pub(crate) struct StateMachineConfig<'a> {
     pub(crate) context_limit: usize,
     pub(crate) compaction_threshold: f64,
     pub(crate) standalone_compaction: bool,
+    pub(crate) context_notice_tokens: usize,
     pub(crate) tool_call_cutoff: usize,
     pub(crate) tool_pair_summarization: bool,
     pub(crate) defer_tools: bool,
@@ -112,6 +114,7 @@ pub(crate) fn build_state_machine(
         context_limit,
         compaction_threshold,
         standalone_compaction,
+        context_notice_tokens,
         tool_call_cutoff,
         tool_pair_summarization,
         defer_tools,
@@ -260,6 +263,15 @@ pub(crate) fn build_state_machine(
         );
     }
     operations.extend(extra_operations);
+    // Last, so steering and turn limits see the tool results first and the notice
+    // is the final thing the next request adds.
+    if !manages_own_context {
+        operations.push(Arc::new(ContextNoticeOperation::new(
+            provider.clone(),
+            context_notice_tokens,
+            max_turns,
+        )));
+    }
     let request_preparer = GooseInferenceRequestPreparer {
         services,
         tool_snapshot,

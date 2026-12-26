@@ -131,6 +131,8 @@ pub struct TurnSettings {
     pub compaction_threshold: f64,
     pub compaction_token_limit: usize,
     pub standalone_compaction: bool,
+    /// Context size that starts the self-compaction notices. Zero turns them off.
+    pub context_notice_tokens: usize,
     /// `None` derives it from the context limit.
     pub tool_call_cutoff: Option<usize>,
     pub auto_effort: Option<Arc<dyn Operation<Session, GooseEffect>>>,
@@ -179,6 +181,11 @@ impl TurnSettings {
             standalone_compaction: config
                 .get_param::<bool>("GOOSE_STANDALONE_COMPACTION")
                 .unwrap_or(false),
+            context_notice_tokens: config
+                .get_param::<usize>(
+                    crate::agents::state_machine::ops_context_notice::CONTEXT_NOTICE_TOKENS_KEY,
+                )
+                .unwrap_or(0),
             tool_call_cutoff: config.get_param::<usize>("GOOSE_TOOL_CALL_CUTOFF").ok(),
             auto_effort: auto_effort_from_config(provider, model_config),
             context_relevance: crate::agents::state_machine_builder::context_relevance_provider(
@@ -845,7 +852,9 @@ impl StateMachineServices {
                     _ => false,
                 };
 
-                if !has_final_output {
+                let is_delegate =
+                    session.session_type == crate::session::session_manager::SessionType::SubAgent;
+                if !has_final_output || is_delegate {
                     if let Ok(provider) = self.provider(session_id).await {
                         if crate::agents::state_machine::ops_self_compact::self_compact_available(
                             &session,
@@ -1041,6 +1050,7 @@ impl StateMachineServices {
             context_limit,
             compaction_threshold,
             standalone_compaction: settings.standalone_compaction,
+            context_notice_tokens: settings.context_notice_tokens,
             tool_call_cutoff,
             tool_pair_summarization: settings.tool_pair_summarization,
             defer_tools: settings.defer_tools,
