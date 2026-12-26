@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: register the session_settings custom request module; TruncateSessionConversationFromMessageRequest; conversation_trash requests.
+// Modified by Jonathan Mohrbacher, 2026: register the session_settings custom request module; TruncateSessionConversationFromMessageRequest; conversation_trash requests; paged ExportSessionRequest/ExportSessionResponse fields.
 use agent_client_protocol::schema::v1::{
     AvailableCommand, ContentBlock, McpServer, Meta, SessionInfo,
 };
@@ -923,6 +923,10 @@ pub struct ExportSessionRequest {
     pub session_id: String,
     #[serde(default)]
     pub format: SessionExportFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -936,8 +940,17 @@ pub enum SessionExportFormat {
 /// Export session response — raw JSON of the goose session with `conversation`,
 /// or a markdown transcript when `format` is `markdown`.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportSessionResponse {
     pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_messages: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_prompt_count: Option<u64>,
 }
 
 /// Import a session from a serialized session JSON string.
@@ -2453,5 +2466,82 @@ mod tests {
             serde_json::from_str(r#"{"sessionId":"abc","format":"markdown"}"#).unwrap();
 
         assert_eq!(req.format, SessionExportFormat::Markdown);
+    }
+
+    #[test]
+    fn unpaged_export_session_request_omits_pagination_fields() {
+        let req: ExportSessionRequest = serde_json::from_str(r#"{"sessionId":"s1"}"#).unwrap();
+        assert_eq!(req.limit, None);
+        assert_eq!(req.before, None);
+
+        let value = serde_json::to_value(&req).unwrap();
+        let obj = value.as_object().unwrap();
+        assert!(!obj.contains_key("limit"));
+        assert!(!obj.contains_key("before"));
+    }
+
+    #[test]
+    fn paged_export_session_request_round_trips_camel_case() {
+        let req: ExportSessionRequest =
+            serde_json::from_str(r#"{"sessionId":"s1","limit":100,"before":"v1:10:2"}"#).unwrap();
+        assert_eq!(req.session_id, "s1");
+        assert_eq!(req.format, SessionExportFormat::Json);
+        assert_eq!(req.limit, Some(100));
+        assert_eq!(req.before.as_deref(), Some("v1:10:2"));
+
+        let value = serde_json::to_value(&req).unwrap();
+        assert_eq!(value["sessionId"], "s1");
+        assert_eq!(value["limit"], 100);
+        assert_eq!(value["before"], "v1:10:2");
+
+        let round_tripped: ExportSessionRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped.session_id, "s1");
+        assert_eq!(round_tripped.limit, Some(100));
+        assert_eq!(round_tripped.before.as_deref(), Some("v1:10:2"));
+    }
+
+    #[test]
+    fn unpaged_export_session_response_serializes_only_data() {
+        let resp = ExportSessionResponse {
+            data: "{}".into(),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_string(&resp).unwrap(), r#"{"data":"{}"}"#);
+    }
+
+    #[test]
+    fn paged_export_session_response_serializes_camel_case_and_omits_none() {
+        let resp = ExportSessionResponse {
+            data: "{}".into(),
+            has_more: Some(true),
+            next_before: Some("v1:10:2".into()),
+            total_messages: Some(42),
+            client_prompt_count: Some(5),
+        };
+        let value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "data": "{}",
+                "hasMore": true,
+                "nextBefore": "v1:10:2",
+                "totalMessages": 42,
+                "clientPromptCount": 5
+            })
+        );
+
+        let partial = ExportSessionResponse {
+            data: "{}".into(),
+            has_more: Some(false),
+            next_before: None,
+            total_messages: Some(10),
+            client_prompt_count: None,
+        };
+        let partial_value = serde_json::to_value(&partial).unwrap();
+        let obj = partial_value.as_object().unwrap();
+        assert_eq!(obj["hasMore"], false);
+        assert_eq!(obj["totalMessages"], 10);
+        assert!(!obj.contains_key("nextBefore"));
+        assert!(!obj.contains_key("clientPromptCount"));
     }
 }

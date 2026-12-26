@@ -287,7 +287,21 @@ jobs:
             "agents::state_machine::ops_oversized_guard::tests::test_skipping_unanswered_tool_request_arguments" \
             "agents::state_machine::ops_oversized_guard::tests::test_skipping_ineligible_messages" \
             "agents::state_machine::ops_oversized_guard::tests::test_normal_sized_messages_not_applicable" \
-            "agents::state_machine::ops_oversized_guard::tests::test_session_persistence_and_idempotency_integration"
+            "agents::state_machine::ops_oversized_guard::tests::test_session_persistence_and_idempotency_integration" \
+            "session::paged_export::tests::test_cursor_round_trip_and_validation" \
+            "session::paged_export::tests::test_invalid_limit_and_not_found" \
+            "session::paged_export::tests::test_empty_session_matches_full_export" \
+            "session::paged_export::tests::test_byte_for_byte_parity_with_export_session" \
+            "session::paged_export::tests::test_cursor_round_trip_with_same_second_ties" \
+            "session::paged_export::tests::test_exact_boundary_at_start_reports_no_more" \
+            "session::paged_export::tests::test_turn_boundary_alignment_and_long_walkback" \
+            "session::paged_export::tests::test_conversation_trash_rows_excluded" \
+            "session::paged_export::tests::test_client_prompt_count_exactness" \
+            "session::paged_export::tests::test_keyset_query_uses_index" \
+            "session::paged_export::tests::test_large_synthetic_session_scaling_and_round_trip" \
+            "acp::server::paged_export::tests::agent_capabilities_advertise_paged_export" \
+            "acp::server::paged_export::tests::paged_export_error_maps_variants" \
+            "acp::server::paged_export::tests::validate_paged_export_request_rejects_markdown_and_missing_limit"
 
           run_exact_tests --release -p goose --features "$F" --test self_compact -- \
             "test_happy_path_self_compact" \
@@ -398,6 +412,12 @@ jobs:
             "canonical::registry::tests::merge_missing_from_preserves_bundled_rows_and_prefers_remote" \
             "canonical::tests::claude_opus_and_sonnet_5_6_resolve_across_providers" \
             "canonical::tests::claude_opus_and_sonnet_5_6_model_config_and_context_limits"
+
+          run_exact_tests --release -p goose-acp-types --lib -- \
+            "custom_requests::tests::unpaged_export_session_request_omits_pagination_fields" \
+            "custom_requests::tests::paged_export_session_request_round_trips_camel_case" \
+            "custom_requests::tests::unpaged_export_session_response_serializes_only_data" \
+            "custom_requests::tests::paged_export_session_response_serializes_camel_case_and_omits_none"
 
           run_exact_tests --release -p goose-cli --lib -- \
             "session::builder::tests::resume_keeps_saved_cache_ttl_when_config_absent"

@@ -621,6 +621,15 @@ impl SessionManager {
         self.storage.export_session(id).await
     }
 
+    pub async fn export_session_paged(
+        &self,
+        id: &str,
+        limit: u64,
+        before: Option<&str>,
+    ) -> Result<crate::session::paged_export::PagedSessionExport> {
+        crate::session::paged_export::export_session_paged(&self.storage, id, limit, before).await
+    }
+
     pub async fn export_session_markdown(&self, id: &str) -> Result<String> {
         let session = self.get_session(id, true).await?;
         let messages = session
@@ -941,7 +950,7 @@ pub(crate) fn role_to_string(role: &Role) -> &'static str {
     }
 }
 
-fn message_timestamp_to_datetime(timestamp: i64) -> Option<DateTime<Utc>> {
+pub(crate) fn message_timestamp_to_datetime(timestamp: i64) -> Option<DateTime<Utc>> {
     let timestamp = if timestamp > MILLISECOND_TIMESTAMP_THRESHOLD {
         timestamp / 1000
     } else {
@@ -950,14 +959,41 @@ fn message_timestamp_to_datetime(timestamp: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(timestamp, 0).single()
 }
 
-fn normalized_message_timestamp_sql(column: &str) -> String {
+pub(crate) fn normalized_message_timestamp_sql(column: &str) -> String {
     format!(
         "CASE WHEN {column} > {MILLISECOND_TIMESTAMP_THRESHOLD} THEN {column} / 1000 ELSE {column} END"
     )
 }
 
-fn user_visible_message_sql(column: &str) -> String {
+pub(crate) fn user_visible_message_sql(column: &str) -> String {
     format!("COALESCE(json_extract({column}, '$.userVisible'), 1) != 0")
+}
+
+pub(crate) async fn get_session_row_on<'e, E: sqlx::Executor<'e, Database = Sqlite>>(
+    executor: E,
+    id: &str,
+) -> Result<Option<Session>> {
+    let session = sqlx::query_as::<_, Session>(
+        r#"
+        SELECT id, working_dir, name, description, user_set_name, session_type, created_at, updated_at, extension_data,
+               total_tokens, input_tokens, output_tokens,
+               cache_read_tokens, cache_write_tokens,
+               accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
+               accumulated_cache_read_tokens, accumulated_cache_write_tokens,
+               accumulated_cost,
+               schedule_id, recipe_json, user_recipe_values_json,
+               provider_name, model_config_json, goose_mode,
+               archived_at, project_id, parent_session_id,
+               system_prompt_override, system_prompt_extras_json, container_id
+        FROM sessions
+        WHERE id = ?
+    "#,
+    )
+    .bind(id)
+    .fetch_optional(executor)
+    .await?;
+
+    Ok(session)
 }
 
 fn session_sort_at(session: &Session) -> DateTime<Utc> {
@@ -2010,26 +2046,14 @@ impl SessionStorage {
         Ok(session)
     }
 
+    pub(crate) async fn get_session_row(&self, id: &str) -> Result<Option<Session>> {
+        get_session_row_on(self.pool().await?, id).await
+    }
+
     async fn get_session(&self, id: &str, include_messages: bool) -> Result<Session> {
         let pool = self.pool().await?;
-        let mut session = sqlx::query_as::<_, Session>(
-            r#"
-        SELECT id, working_dir, name, description, user_set_name, session_type, created_at, updated_at, extension_data,
-               total_tokens, input_tokens, output_tokens,
-               cache_read_tokens, cache_write_tokens,
-               accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
-               accumulated_cache_read_tokens, accumulated_cache_write_tokens,
-               accumulated_cost,
-               schedule_id, recipe_json, user_recipe_values_json,
-               provider_name, model_config_json, goose_mode,
-               archived_at, project_id, parent_session_id,
-               system_prompt_override, system_prompt_extras_json, container_id
-        FROM sessions
-        WHERE id = ?
-    "#,
-        )
-            .bind(id)
-            .fetch_optional(pool)
+        let mut session = self
+            .get_session_row(id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Session not found"))?;
 

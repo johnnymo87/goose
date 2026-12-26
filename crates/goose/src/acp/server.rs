@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: session/prompt turn_failed errors carry data.kind and data.message; register session_settings (settings/set) and honour session/prompt _meta.goose.maxTurns; session/prompt _meta.goose.messageId sets the stored user message id; advertise truncateFromMessage and conversationTrash; reaching max turns ends the prompt with stopReason max_turn_requests; emit _meta.goose.compacting session_info_update for rolling_memory folds.
+// Modified by Jonathan Mohrbacher, 2026: session/prompt turn_failed errors carry data.kind and data.message; register session_settings (settings/set) and honour session/prompt _meta.goose.maxTurns; session/prompt _meta.goose.messageId sets the stored user message id; advertise truncateFromMessage, conversationTrash, and pagedExport; reaching max turns ends the prompt with stopReason max_turn_requests; emit _meta.goose.compacting session_info_update for rolling_memory folds.
 use crate::acp::custom_notifications::*;
 use crate::acp::custom_requests::*;
 pub(super) use crate::acp::response_builder::{
@@ -124,6 +124,7 @@ mod manage_sessions;
 mod message_meta;
 mod new_session;
 mod onboarding;
+mod paged_export;
 mod prompts;
 mod providers;
 mod recipe;
@@ -424,6 +425,10 @@ fn agent_capabilities_meta() -> Option<Meta> {
     goose.insert(
         conversation_trash::CONVERSATION_TRASH_CAPABILITY.to_string(),
         serde_json::json!(conversation_trash::CONVERSATION_TRASH_VERSION),
+    );
+    goose.insert(
+        paged_export::PAGED_EXPORT_CAPABILITY.to_string(),
+        serde_json::json!(paged_export::PAGED_EXPORT_VERSION),
     );
     if cfg!(feature = "local-inference") {
         goose.insert("localInference".to_string(), serde_json::json!({}));

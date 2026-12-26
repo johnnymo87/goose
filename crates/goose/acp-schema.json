@@ -4362,6 +4362,19 @@
         "format": {
           "$ref": "#/$defs/SessionExportFormat",
           "default": "json"
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "before": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -4383,6 +4396,32 @@
       "properties": {
         "data": {
           "type": "string"
+        },
+        "hasMore": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "nextBefore": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "totalMessages": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "clientPromptCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         }
       },
       "required": [
