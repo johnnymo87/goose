@@ -1,10 +1,11 @@
-// Added by Jonathan Mohrbacher, 2026: self-compaction operation on the state machine (in-band warm prefix with standalone fallback).
+// Added by Jonathan Mohrbacher, 2026: self-compaction operation on the state machine (in-band warm prefix with standalone fallback); offered to delegates and repeatable within a turn after 50K of growth.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_agent::compaction::CompactionMode;
+use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
 use oi_kit_agent::inference::record_chat_usage;
 use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
 use oi_kit_context_management::{summary_message, Templates};
@@ -12,6 +13,7 @@ use oi_kit_providers::model::ModelConfig;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Role, Tool, ToolAnnotations};
 use tracing_futures::Instrument;
 
+use crate::agents::platform_extensions::summon::DEFAULT_RESUME_INSTRUCTIONS;
 use crate::agents::state_machine::ops_llm::chat_span;
 use crate::agents::state_machine::{
     applied, assistant_turn_count, ends_turn, messages_since_kickoff, not_applicable,
@@ -34,11 +36,16 @@ use oi_kit_providers::conversation::unanswered_tool_requests;
 pub const SELF_COMPACT_TOOL_NAME: &str = "self_compact_and_resume";
 pub const SELF_COMPACT_PROMPT_MAX_CHARS: usize = 16_000;
 pub const SELF_COMPACT_TOOL_DESCRIPTION: &str =
-    "Compact your own context and continue with a resumption prompt you write. Use it only when your context has grown long enough that earlier detail is being crowded out, or when the user asks you to; it is not a routine step between tasks, and works at most once per turn. Before calling it, persist anything durable (beads, plan files, commits) that a summary may lose. After this step the conversation so far is replaced by a summary and `prompt` is delivered to you as the next user message; you keep working in the same turn. Call it alone, as the last tool call of the step. The prompt must stand on its own: restate the goal, the current state, and the first concrete action.";
+    "Compact your own context and continue with a resumption prompt you write. Use it only when your context has grown long enough that earlier detail is being crowded out, or when the user or a context notice asks you to; it is not a routine step between tasks. Within one turn it works again only after your context has grown by another 50K tokens. Before calling it, persist anything durable (beads, plan files, commits) that a summary may lose. After this step the conversation so far is replaced by a summary and `prompt` is delivered to you as the next user message; you keep working in the same turn. Call it alone, as the last tool call of the step. The prompt must stand on its own: restate the goal, the current state, and the first concrete action.";
 pub const SELF_COMPACT_SUCCESS_MESSAGE: &str =
     "Compaction runs right after this step; your prompt will be the next user message. Do not call other tools in this step.";
 pub const SELF_COMPACT_ALREADY_COMPACTED_MESSAGE: &str =
-    "Already self-compacted in this turn; continue from the resume prompt. Context overflow is still handled automatically.";
+    "Self-compaction already ran or was tried in this turn, and your context has grown by less than 50K tokens since; continue your task. Context overflow is still handled automatically.";
+pub const SELF_COMPACT_FAILED_CONTINUE_MESSAGE: &str =
+    "Self-compaction failed and your context is unchanged. Continue your task from where you left off.";
+/// How far the context must grow past the last compaction before another one in the
+/// same turn. This is what keeps repeated self-compaction from looping.
+pub const SELF_COMPACT_REARM_TOKENS: i64 = 50_000;
 pub const SELF_COMPACTED_NOTE_TEXT: &str = "Context self-compacted.";
 
 pub const SELF_COMPACT_OP_NAME: &str = "self_compact";
@@ -46,6 +53,7 @@ pub const NOTE_ARMED: &str = "armed";
 pub const NOTE_REQUEST: &str = "request";
 pub const NOTE_OUTCOME: &str = "outcome";
 pub const NOTE_TURNS_BEFORE: &str = "turns_before";
+pub const NOTE_FAILED_AT_TOKENS: &str = "failed_at_tokens";
 
 pub const OUTCOME_FAILED: &str = "failed";
 pub const OUTCOME_SKIPPED: &str = "skipped";
@@ -270,6 +278,32 @@ pub fn self_compact_failed_notice(error: &str, prompt: &str) -> Message {
     msg
 }
 
+/// Tells a delegate to carry on. One hidden user message, so the failure costs no
+/// extra turn, and it records the outcome that disarms the attempt.
+fn self_compact_failed_continue_message(session: &Session) -> Message {
+    let mut msg = Message::user()
+        .with_text(SELF_COMPACT_FAILED_CONTINUE_MESSAGE)
+        .with_metadata(MessageMetadata::agent_only());
+    if let Some(latest) = session
+        .conversation
+        .as_ref()
+        .and_then(|conversation| conversation.messages().iter().map(|m| m.created).max())
+    {
+        msg.created = msg.created.max(latest);
+    }
+    msg.metadata.set_operation_note(
+        SELF_COMPACT_OP_NAME,
+        NOTE_OUTCOME,
+        serde_json::json!(OUTCOME_FAILED),
+    );
+    msg.metadata.set_operation_note(
+        SELF_COMPACT_OP_NAME,
+        NOTE_FAILED_AT_TOKENS,
+        serde_json::json!(session.usage.total_tokens.unwrap_or(0)),
+    );
+    msg
+}
+
 pub fn armed_prompt(messages: &[Message]) -> Option<String> {
     for msg in messages.iter().rev() {
         if msg
@@ -289,6 +323,15 @@ pub fn armed_prompt(messages: &[Message]) -> Option<String> {
     None
 }
 
+/// A message someone sent to start a turn: not a tool result, a steer, a resume
+/// prompt or one of goose's own hidden messages.
+fn starts_user_turn(message: &Message) -> bool {
+    message.role == Role::User
+        && !message.is_tool_response()
+        && message.is_user_visible()
+        && !message.metadata.steer
+}
+
 pub fn compacted_turns_before(messages: &[Message]) -> Option<u32> {
     for msg in messages.iter().rev() {
         if let Some(val) = msg
@@ -297,11 +340,7 @@ pub fn compacted_turns_before(messages: &[Message]) -> Option<u32> {
         {
             return val.as_u64().map(|v| v as u32);
         }
-        if msg.role == Role::User
-            && !msg.is_tool_response()
-            && msg.is_user_visible()
-            && !msg.metadata.steer
-        {
+        if starts_user_turn(msg) {
             return None;
         }
     }
@@ -309,13 +348,14 @@ pub fn compacted_turns_before(messages: &[Message]) -> Option<u32> {
 }
 
 pub fn self_compact_available(session: &Session, provider: &dyn Provider) -> bool {
-    if session.session_type == SessionType::SubAgent {
-        return false;
-    }
+    // A recipe retry resets the conversation to its start, which compaction rewrites.
+    // Every delegate has a response schema; other sessions with one are unattended
+    // recipe runs whose tool list is pinned by their owners.
+    let delegate = session.session_type == SessionType::SubAgent;
     if session
         .recipe
         .as_ref()
-        .is_some_and(|r| r.retry.is_some() || r.response.is_some())
+        .is_some_and(|r| r.retry.is_some() || (r.response.is_some() && !delegate))
     {
         return false;
     }
@@ -329,6 +369,92 @@ pub fn self_compact_available(session: &Session, provider: &dyn Provider) -> boo
         return false;
     }
     true
+}
+
+/// Context added since the last compaction, measured from the first model call after
+/// it. `None` until that call reports its usage.
+fn growth_since_compaction(session: &Session, messages: &[Message]) -> Option<i64> {
+    let summary = messages.iter().rposition(Message::is_compaction_summary)?;
+    let landed = messages[summary + 1..]
+        .iter()
+        .filter_map(|message| message.metadata.usage.as_ref()?.total_tokens)
+        .find(|tokens| *tokens > 0)?;
+    Some(session.usage.total_tokens? - landed)
+}
+
+/// Growth since a failed attempt in this turn that nothing has superseded.
+fn growth_since_failure(session: &Session, messages: &[Message]) -> Option<i64> {
+    let failed_at = messages
+        .iter()
+        .rev()
+        .take_while(|message| !message.is_compaction_summary() && !starts_user_turn(message))
+        .filter(|message| message.is_agent_visible())
+        .find_map(|message| {
+            message
+                .metadata
+                .operation_note(SELF_COMPACT_OP_NAME, NOTE_FAILED_AT_TOKENS)?
+                .as_i64()
+        })?;
+    Some(session.usage.total_tokens.unwrap_or(0) - failed_at)
+}
+
+/// Whether a self-compaction would be accepted now: the first in a turn always is,
+/// a later one only once the context has grown enough since the last attempt.
+pub fn self_compact_ready(session: &Session, messages: &[Message]) -> bool {
+    if let Some(growth) = growth_since_failure(session, messages) {
+        return growth >= SELF_COMPACT_REARM_TOKENS;
+    }
+    compacted_turns_before(messages).is_none()
+        || growth_since_compaction(session, messages)
+            .is_some_and(|growth| growth >= SELF_COMPACT_REARM_TOKENS)
+}
+
+/// Turns taken since the user's message, across any self-compactions in between.
+pub(super) fn turns_taken(messages: &[Message], turn_start: usize) -> u32 {
+    compacted_turns_before(messages).unwrap_or(0) + assistant_turn_count(&messages[turn_start..])
+}
+
+/// The model writes its own resume prompt. A delegate has nobody to ask when that
+/// prompt leaves something out, so its task and output contract are restated. A
+/// resumed delegate also has the follow-up that started this turn.
+fn resume_text(session: &Session, messages: &[Message], prompt: &str) -> String {
+    let mut text = prompt.to_string();
+    let Some(recipe) = session
+        .recipe
+        .as_ref()
+        .filter(|_| session.session_type == SessionType::SubAgent)
+    else {
+        return text;
+    };
+    let task = recipe.prompt.as_deref().unwrap_or_default().trim();
+    if !task.is_empty() {
+        text.push_str(&format!(
+            "\n\nFor reference, the task you were originally given:\n\n\
+             <original-task>\n{task}\n</original-task>"
+        ));
+    }
+    let request = messages
+        .iter()
+        .rev()
+        .filter(|message| starts_user_turn(message))
+        .map(Message::as_concat_text)
+        .find(|text| text != DEFAULT_RESUME_INSTRUCTIONS)
+        .unwrap_or_default();
+    let request = request.trim();
+    // A new delegate's first message is the task behind a "Subagent ID" line.
+    if !request.is_empty() && (task.is_empty() || !request.ends_with(task)) {
+        text.push_str(&format!(
+            "\n\nThe latest request, which is the one you are working on:\n\n\
+             <current-request>\n{request}\n</current-request>"
+        ));
+    }
+    if recipe.response.is_some() {
+        text.push_str(&format!(
+            "\n\nWhen the work is done, you must still call the `{FINAL_OUTPUT_TOOL_NAME}` tool \
+             with your final answer, in the format it describes."
+        ));
+    }
+    text
 }
 
 fn has_unanswered_tool_requests(messages: &[Message]) -> bool {
@@ -364,6 +490,27 @@ impl SelfCompactOperation {
     pub fn with_mode(mut self, mode: CompactionMode) -> Self {
         self.mode = mode;
         self
+    }
+
+    /// Ends the turn so the user can decide what to do. A delegate has no user, and
+    /// ending its turn would lose its work, so it carries on with its context intact.
+    fn fail(
+        &self,
+        session: &Session,
+        mut effects: Vec<GooseEffect>,
+        reason: &str,
+        prompt: &str,
+        emit: &Emitter,
+    ) -> Result<OperationResult<GooseEffect>> {
+        if session.session_type == SessionType::SubAgent && !emit.cancel_token().is_cancelled() {
+            tracing::warn!(session.id = %session.id, reason, "delegate self-compaction failed");
+            effects.push(self_compact_failed_continue_message(session).into());
+            return applied(effects);
+        }
+        let notice = emit.message(self_compact_failed_notice(reason, prompt));
+        effects.push(notice.into());
+        self.outcome_yielded.store(true, Ordering::SeqCst);
+        yielded_with(effects)
     }
 
     fn request_message(&self, prompt: &str) -> Message {
@@ -431,7 +578,7 @@ impl SelfCompactOperation {
                     conversation.messages(),
                     request_index,
                     summary,
-                    prompt,
+                    &resume_text(session, conversation.messages(), prompt),
                     turns_before,
                     emit,
                 );
@@ -449,14 +596,11 @@ impl SelfCompactOperation {
                 } else {
                     &err.to_string()
                 };
-                self.outcome_yielded.store(true, Ordering::SeqCst);
-                let mut effects = match request_index {
+                let effects = match request_index {
                     Some(idx) => abandon_messages(&conversation.messages()[idx..])?,
                     None => Vec::new(),
                 };
-                let notice = emit.message(self_compact_failed_notice(reason, prompt));
-                effects.push(notice.into());
-                yielded_with(effects)
+                self.fail(session, effects, reason, prompt, emit)
             }
         }
     }
@@ -481,17 +625,14 @@ impl SelfCompactOperation {
         if let Some(kind) = trailing_error(conversation) {
             if kind != MessageErrorKind::ContextLengthExceeded {
                 let reason = trailing_error_reason(conversation);
-                let mut effects = abandon_messages(&messages[request_index..])?;
-                self.outcome_yielded.store(true, Ordering::SeqCst);
-                let notice = emit.message(self_compact_failed_notice(&reason, prompt));
-                effects.push(notice.into());
-                return yielded_with(effects);
+                let effects = abandon_messages(&messages[request_index..])?;
+                return self.fail(session, effects, &reason, prompt, emit);
             }
         } else if replies.is_empty() {
             return not_applicable();
         }
 
-        let turns_before = assistant_turn_count(&messages[turn_start..request_index]);
+        let turns_before = turns_taken(&messages[..request_index], turn_start);
         let text = replies
             .iter()
             .flat_map(|message| message.content.iter())
@@ -523,7 +664,7 @@ impl SelfCompactOperation {
             messages,
             Some(request_index),
             summary,
-            prompt,
+            &resume_text(session, conversation.messages(), prompt),
             turns_before,
             emit,
         );
@@ -613,16 +754,17 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
         if let Some(prompt) = armed_prompt(messages) {
             if !has_unanswered_tool_requests(messages) {
                 if !self_compact_available(session, self.provider.as_ref()) {
-                    self.outcome_yielded.store(true, Ordering::SeqCst);
-                    let notice = self_compact_failed_notice(
+                    return self.fail(
+                        session,
+                        Vec::new(),
                         "self-compaction is no longer available in this session",
                         &prompt,
+                        emit,
                     );
-                    let notice = emit.message(notice);
-                    return yielded_with([notice.into()]);
                 }
 
-                if assistant_turn_count(messages) >= self.max_turns {
+                let turns = turns_taken(all_messages, turn_start);
+                if turns >= self.max_turns {
                     self.outcome_yielded.store(true, Ordering::SeqCst);
                     let notice = emit.message(self_compact_skipped_notice(&prompt));
                     let max_turns = emit.message(
@@ -637,7 +779,6 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
                 return match self.mode {
                     CompactionMode::InBand => applied([self.request_message(&prompt).into()]),
                     CompactionMode::Standalone => {
-                        let turns = assistant_turn_count(messages);
                         self.run_standalone(
                             session,
                             conversation,
@@ -665,7 +806,7 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
 
         if !self_compact_requests.is_empty() {
             let mut response = Message::user();
-            let already_compacted = compacted_turns_before(conversation.messages()).is_some();
+            let ready = self_compact_ready(session, all_messages);
             let mut last_valid_prompt = None;
 
             for request in self_compact_requests {
@@ -673,7 +814,7 @@ impl Operation<Session, GooseEffect> for SelfCompactOperation {
                     Ok(CallToolResult::error(vec![ContentBlock::text(
                         "self_compact_and_resume is not available in this session",
                     )]))
-                } else if already_compacted {
+                } else if !ready {
                     Ok(CallToolResult::error(vec![ContentBlock::text(
                         SELF_COMPACT_ALREADY_COMPACTED_MESSAGE,
                     )]))
@@ -968,6 +1109,52 @@ pub(crate) mod tests {
 
         let genuine_user = Message::user().with_text("genuine user message");
         assert_eq!(compacted_turns_before(&[resume, genuine_user]), None);
+    }
+
+    fn delegate_with_task(task: &str) -> Session {
+        let mut recipe = crate::recipe::Recipe::from_content(
+            "title: t\ndescription: d\nprompt: p\nresponse:\n  json_schema:\n    type: object\n",
+        )
+        .unwrap();
+        recipe.prompt = Some(task.to_string());
+        Session {
+            session_type: SessionType::SubAgent,
+            recipe: Some(recipe),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_resume_text_skips_the_default_resume_instructions() {
+        let session = delegate_with_task("Task A");
+        let first = Message::user().with_text("Subagent ID: x\n\nTask A");
+        let follow_up = Message::user().with_text("Also cover the tests");
+        let default = Message::user().with_text(DEFAULT_RESUME_INSTRUCTIONS);
+
+        let text = resume_text(
+            &session,
+            &[first.clone(), follow_up, default.clone()],
+            "Go on",
+        );
+        assert!(text.contains("<current-request>\nAlso cover the tests"));
+        assert!(!text.contains(DEFAULT_RESUME_INSTRUCTIONS));
+
+        let text = resume_text(&session, &[first, default], "Go on");
+        assert!(text.contains("<original-task>\nTask A") && !text.contains("<current-request>"));
+    }
+
+    #[test]
+    fn test_failed_attempt_only_blocks_its_own_turn() {
+        let mut session = delegate_with_task("Task A");
+        session.usage.total_tokens = Some(262_000);
+        let mut messages = vec![
+            Message::user().with_text("Task A"),
+            self_compact_failed_continue_message(&session),
+        ];
+        session.usage.total_tokens = Some(270_000);
+        assert!(!self_compact_ready(&session, &messages));
+        messages.push(Message::user().with_text("Also cover the tests"));
+        assert!(self_compact_ready(&session, &messages));
     }
 
     struct DummyTestProvider;

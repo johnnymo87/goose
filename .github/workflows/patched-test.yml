@@ -172,9 +172,23 @@ jobs:
             "agents::state_machine::ops_self_compact::tests::test_armed_prompt_derivation" \
             "agents::state_machine::ops_self_compact::tests::test_compacted_turns_before_derivation" \
             "agents::state_machine::ops_self_compact::tests::test_self_compact_turn_limit_operation" \
+            "agents::state_machine::ops_self_compact::tests::test_resume_text_skips_the_default_resume_instructions" \
+            "agents::state_machine::ops_self_compact::tests::test_failed_attempt_only_blocks_its_own_turn" \
             "agents::state_machine::ops_self_compact::tests::test_finalize_cancellation_guards" \
             "agents::state_machine::ops_self_compact::tests::test_finalize_cancellation_skips_prompt_with_persisted_outcome" \
             "agents::state_machine::ops_self_compact::tests::test_awaits_self_compact_reply_tracks_latest_agent_visible_message" \
+            "agents::state_machine::ops_context_notice::tests::notice_steps_every_fifty_thousand_tokens" \
+            "agents::state_machine::ops_context_notice::tests::notice_gets_firmer_and_always_names_the_tool" \
+            "agents::state_machine::ops_context_notice::tests::last_notice_step_ignores_notices_hidden_by_compaction" \
+            "agents::state_machine::ops_context_notice::turn_tests::delegate_compacts_after_a_notice_and_returns_a_valid_answer" \
+            "agents::state_machine::ops_context_notice::turn_tests::turn_limit_and_budget_count_across_repeated_compactions" \
+            "agents::state_machine::ops_context_notice::turn_tests::compacting_again_without_growth_is_refused" \
+            "agents::state_machine::ops_context_notice::turn_tests::delegate_survives_a_failed_compaction" \
+            "agents::state_machine::ops_context_notice::turn_tests::overflow_after_a_failed_compaction_carries_the_task" \
+            "agents::state_machine::ops_context_notice::turn_tests::a_resumed_delegate_keeps_its_follow_up" \
+            "agents::state_machine::ops_context_notice::turn_tests::no_notice_when_few_turns_are_left" \
+            "agents::state_machine::ops_context_notice::turn_tests::notices_repeat_every_fifty_thousand_tokens_and_keep_the_prefix" \
+            "agents::state_machine::ops_context_notice::turn_tests::no_notice_when_off_or_when_the_session_cannot_self_compact" \
             "session::session_history_search::tests::test_has_folded_history" \
             "session::session_history_search::tests::test_fts5_ranking_and_snippet_extraction" \
             "session::session_history_search::tests::test_session_scoping" \
@@ -286,7 +300,7 @@ jobs:
             "test_cancel_during_summary_self_compact" \
             "test_max_turns_skips_compaction_self_compact" \
             "test_tool_not_advertised_when_self_compact_disabled_by_config" \
-            "test_tool_not_advertised_for_subagent_session" \
+            "test_tool_advertised_for_subagent_session" \
             "test_tool_not_advertised_when_recipe_retry_configured" \
             "test_tool_not_advertised_when_recipe_response_configured" \
             "test_tool_not_advertised_when_provider_manages_own_context" \
@@ -343,6 +357,7 @@ jobs:
             "test_session_history_search_end_to_end_after_fold"
 
           run_exact_tests --release -p oi-kit-agent --lib -- \
+            "compaction::layout::tests::latest_prompt_skips_automatic_asides" \
             "mcp::startup_timeout::tests::test_mcp_client_startup_timeout_format" \
             "mcp::startup_timeout::tests::test_mcp_client_startup_timeout_resolve" \
             "mcp::startup_timeout::tests::test_mcp_client_startup_timeout_auto_lifecycle" \

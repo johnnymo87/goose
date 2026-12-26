@@ -62,7 +62,7 @@ pub struct DelegateParams {
     pub resume: Option<String>,
 }
 
-const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
+pub(crate) const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
 
 struct SubagentConfig {
     provider_name: String,

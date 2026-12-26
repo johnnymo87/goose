@@ -1,4 +1,4 @@
-// Modified by Jonathan Mohrbacher, 2026: export retry and compaction failure checks for turn errors; self-compaction operation; rolling memory operation; wrap SkillOperation for tool-less sessions; session_history_search operation; oversized message guard operation.
+// Modified by Jonathan Mohrbacher, 2026: export retry and compaction failure checks for turn errors; self-compaction operation; rolling memory operation; wrap SkillOperation for tool-less sessions; session_history_search operation; oversized message guard operation; context notice operation.
 //! Runs an ordered, re-entrant pipeline over persisted conversation state.
 //!
 //! Callers persist incoming messages, construct `Step`s from their own operations,
@@ -9,6 +9,7 @@
 mod effects;
 mod inference_preparation;
 mod ops_auto_effort;
+pub mod ops_context_notice;
 mod ops_context_relevance;
 mod ops_doctor;
 mod ops_final_output;
@@ -64,6 +65,7 @@ pub(super) use inference_preparation::GooseInferenceRequestPreparer;
 pub(crate) use oi_kit_agent::compaction::is_compaction_failure_message;
 pub(super) use oi_kit_agent::compaction::{CompactionMode, CompactionOperation};
 pub(super) use ops_auto_effort::AutoEffortOperation;
+pub(super) use ops_context_notice::ContextNoticeOperation;
 pub(super) use ops_context_relevance::{ContextRelevanceOperation, UnavailableDecisions};
 pub(super) use ops_doctor::DoctorOperation;
 pub(super) use ops_final_output::{recipe_unsupported_message, GooseFinalOutputSchemaSource};

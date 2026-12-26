@@ -1067,7 +1067,7 @@ async fn test_tool_not_advertised_when_self_compact_disabled_by_config() -> Resu
 }
 
 #[tokio::test]
-async fn test_tool_not_advertised_for_subagent_session() -> Result<()> {
+async fn test_tool_advertised_for_subagent_session() -> Result<()> {
     isolate_process();
     let ctx = TestContext::with_type_and_mode(SessionType::SubAgent, GooseMode::Auto).await?;
     let provider = Arc::new(ScriptedSelfCompactProvider::new(vec![
@@ -1094,11 +1094,11 @@ async fn test_tool_not_advertised_for_subagent_session() -> Result<()> {
     let calls = recorded.lock().await.clone();
     assert_eq!(calls.len(), 1);
     assert!(
-        !calls[0]
+        calls[0]
             .tools
             .iter()
             .any(|t| t.name == SELF_COMPACT_TOOL_NAME),
-        "tool must not be advertised for subagent session"
+        "delegates must be offered the tool"
     );
     Ok(())
 }
@@ -1547,8 +1547,16 @@ async fn test_recheck_availability_when_about_to_compact_self_compact() -> Resul
         tool_resp,
     ]);
 
+    let mut recipe = Recipe::from_content("title: t\ndescription: d\nprompt: p\n")?;
+    recipe.retry = Some(goose::agents::types::RetryConfig {
+        max_retries: 3,
+        timeout_seconds: None,
+        on_failure: None,
+        on_failure_timeout_seconds: None,
+        checks: vec![],
+    });
     let session = Session {
-        session_type: SessionType::SubAgent,
+        recipe: Some(recipe),
         ..Default::default()
     };
 
