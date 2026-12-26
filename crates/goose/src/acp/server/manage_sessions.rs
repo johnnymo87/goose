@@ -110,6 +110,9 @@ impl AcpConnection {
         &self,
         req: ExportSessionRequest,
     ) -> Result<ExportSessionResponse, agent_client_protocol::Error> {
+        if req.limit.is_some() || req.before.is_some() {
+            return self.on_export_session_paged(req).await;
+        }
         let data = match req.format {
             SessionExportFormat::Json => {
                 self.services
@@ -125,7 +128,10 @@ impl AcpConnection {
             }
         }
         .internal_err()?;
-        Ok(ExportSessionResponse { data })
+        Ok(ExportSessionResponse {
+            data,
+            ..Default::default()
+        })
     }
 
     pub(super) async fn on_import_session(
