@@ -123,8 +123,8 @@ pub(super) fn tool_span(tool_name: &str, tool_call_id: &str, session_id: &str) -
 
 fn with_telemetry(result: ToolCallResult, span: tracing::Span) -> ToolCallResult {
     let future = async move {
-        let result =
-            crate::agents::large_response_handler::process_tool_response(result.result.await);
+        let result = crate::agents::secret_mask::mask_tool_result(result.result.await);
+        let result = crate::agents::large_response_handler::process_tool_response(result);
         crate::agents::gen_ai_telemetry::record_tool_result(&tracing::Span::current(), &result);
         match &result {
             Ok(result) if result.is_error == Some(true) => {
@@ -646,6 +646,26 @@ impl ToolExecution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tool_results_are_masked_before_they_are_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = "fake-value-0123456789-abcdefghij";
+        let list = dir.path().join("list");
+        std::fs::write(dir.path().join("demo"), fake).unwrap();
+        let entry = format!("demo {}\n", dir.path().join("demo").display());
+        std::fs::write(&list, entry).unwrap();
+        let _env = env_lock::lock_env([("GOOSE_SECRET_MASK_LIST", list.to_str())]);
+
+        let output = CallToolResult::success(vec![ContentBlock::text(format!("KEY={fake}"))]);
+        let result = with_telemetry(ToolCallResult::from(Ok(output)), tracing::Span::none());
+        let result = result.result.await.unwrap();
+
+        assert_eq!(
+            result.content[0].as_text().unwrap().text,
+            "KEY=[hidden secret: demo]"
+        );
+    }
 
     #[test]
     fn extension_prompt_parts_render_one_block_per_extension() {

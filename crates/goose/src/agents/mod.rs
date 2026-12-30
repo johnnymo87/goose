@@ -19,6 +19,7 @@ pub mod reply_parts;
 pub mod retry;
 #[cfg(feature = "scheduler")]
 mod schedule_tool;
+mod secret_mask;
 mod services;
 mod session_hooks;
 mod session_runtime;

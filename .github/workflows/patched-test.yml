@@ -288,6 +288,17 @@ jobs:
             "agents::state_machine::ops_oversized_guard::tests::test_skipping_ineligible_messages" \
             "agents::state_machine::ops_oversized_guard::tests::test_normal_sized_messages_not_applicable" \
             "agents::state_machine::ops_oversized_guard::tests::test_session_persistence_and_idempotency_integration" \
+            "agents::secret_mask::tests::masks_plain_url_and_base64_forms_and_names_the_secret" \
+            "agents::secret_mask::tests::leaves_ordinary_text_and_short_values_alone" \
+            "agents::secret_mask::tests::masks_the_lines_of_a_key_file" \
+            "agents::secret_mask::tests::masks_the_strings_inside_a_json_secret" \
+            "agents::secret_mask::tests::skips_the_public_parts_of_credentials" \
+            "agents::secret_mask::tests::reports_entries_it_cannot_mask_without_quoting_the_list" \
+            "agents::secret_mask::tests::finds_placeholders_of_loaded_secrets_only" \
+            "agents::secret_mask::tests::masks_text_structured_content_and_errors" \
+            "agents::secret_mask::tests::reads_new_values_from_the_list_and_keeps_old_ones" \
+            "agents::state_machine::ops_toolcalling::tests::tool_results_are_masked_before_they_are_returned" \
+            "agents::platform_extensions::developer::edit::tests::test_masked_placeholder_is_not_written_over_a_secret" \
             "session::paged_export::tests::test_cursor_round_trip_and_validation" \
             "session::paged_export::tests::test_invalid_limit_and_not_found" \
             "session::paged_export::tests::test_empty_session_matches_full_export" \
