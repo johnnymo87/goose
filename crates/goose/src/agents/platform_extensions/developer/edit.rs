@@ -43,6 +43,9 @@ impl EditTools {
         params: FileWriteParams,
         working_dir: Option<&Path>,
     ) -> CallToolResult {
+        if let Some(reason) = crate::agents::secret_mask::refuse_placeholder(&params.content) {
+            return CallToolResult::error(vec![visible_text(reason)]);
+        }
         let path = resolve_path(&params.path, working_dir);
 
         if let Some(parent) = path.parent() {
@@ -85,6 +88,11 @@ impl EditTools {
         params: FileEditParams,
         working_dir: Option<&Path>,
     ) -> CallToolResult {
+        if let Some(reason) = crate::agents::secret_mask::refuse_placeholder_match(&params.before)
+            .or_else(|| crate::agents::secret_mask::refuse_placeholder(&params.after))
+        {
+            return CallToolResult::error(vec![visible_text(reason)]);
+        }
         let path = resolve_path(&params.path, working_dir);
 
         let content = match fs::read_to_string(&path) {
@@ -273,6 +281,40 @@ mod tests {
         assert!(!result.is_error.unwrap_or(false));
         assert!(path.exists());
         assert_eq!(fs::read_to_string(&path).unwrap(), "Hello, world!\nLine 2");
+    }
+
+    #[test]
+    fn test_masked_placeholder_is_not_written_over_a_secret() {
+        let dir = setup();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, "fake-value-for-edit-0123456789").unwrap();
+        let list = dir.path().join("list");
+        fs::write(&list, format!("edit_demo {}\n", secret.display())).unwrap();
+        let _env = env_lock::lock_env([("GOOSE_SECRET_MASK_LIST", list.to_str())]);
+
+        let path = dir.path().join("config");
+        let original = "MODE=dev\nKEY=fake-value-for-edit-0123456789";
+        fs::write(&path, original).unwrap();
+        let masked = "KEY=[hidden secret: edit_demo]".to_string();
+        let write = EditTools::new().file_write(FileWriteParams {
+            path: path.display().to_string(),
+            content: masked.clone(),
+        });
+        let edit = EditTools::new().file_edit(FileEditParams {
+            path: path.display().to_string(),
+            before: "MODE=dev".to_string(),
+            after: masked.clone(),
+        });
+        let unmatched = EditTools::new().file_edit(FileEditParams {
+            path: path.display().to_string(),
+            before: masked,
+            after: "KEY=other".to_string(),
+        });
+
+        assert_eq!((write.is_error, edit.is_error), (Some(true), Some(true)));
+        let reason = &unmatched.content[0].as_text().unwrap().text;
+        assert!(reason.contains("Match on other text"), "{reason}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]

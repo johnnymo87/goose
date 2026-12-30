@@ -238,6 +238,7 @@ impl Operation<Session, GooseEffect> for SessionHistorySearchOperation {
                     Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
                 }
             };
+            let result = crate::agents::secret_mask::mask_tool_result(result);
             response.add_tool_response_with_metadata(request.id, result, request.metadata.as_ref());
         }
 
